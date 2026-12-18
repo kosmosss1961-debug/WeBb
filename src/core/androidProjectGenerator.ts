@@ -3416,6 +3416,14 @@ if [ "$BUILD_HEV" = "true" ]; then
   sed -i.bak 's/^ENABLE_IO_SPLICE_SYSCALL := 1$/ENABLE_IO_SPLICE_SYSCALL := 0/' "$TASK_SYSTEM_CONFIG"
   rm -f "$TASK_SYSTEM_CONFIG.bak"
   grep -q '^ENABLE_IO_SPLICE_SYSCALL := 0$' "$TASK_SYSTEM_CONFIG" || { echo "Could not disable unavailable API 19 splice syscall." >&2; exit 2; }
+  TASK_SOCKET_IO="$HEV_DIR/third-part/hev-task-system/src/lib/io/socket/hev-task-io-socket.c"
+  [ -s "$TASK_SOCKET_IO" ] || { echo "HEV socket I/O source not found." >&2; exit 2; }
+  # Android 4.4 lacks accept4/recvmmsg/sendmmsg; select the portable socket-call fallbacks.
+  sed -i.bak '/hev_task_io_socket_accept/,/^}/ s/^#ifndef SOCK_NONBLOCK$/#if !defined(SOCK_NONBLOCK) || defined(__ANDROID__)/' "$TASK_SOCKET_IO"
+  sed -i.bak 's/^#ifdef MSG_WAITFORONE$/#if defined(MSG_WAITFORONE) \\&\\& !defined(__ANDROID__)/' "$TASK_SOCKET_IO"
+  rm -f "$TASK_SOCKET_IO.bak"
+  [ "$(grep -c '^#if !defined(SOCK_NONBLOCK) || defined(__ANDROID__)$' "$TASK_SOCKET_IO")" -eq 2 ] || { echo "Could not select API 19 accept() fallback." >&2; exit 2; }
+  [ "$(grep -c '^#if defined(MSG_WAITFORONE) && !defined(__ANDROID__)$' "$TASK_SOCKET_IO")" -eq 2 ] || { echo "Could not select API 19 sendmsg()/recvmsg() fallbacks." >&2; exit 2; }
   for ABI in "\${ABIS[@]}"; do
     echo "  ABI: $ABI"
     (
