@@ -44,7 +44,7 @@ jobs:
           distribution: temurin
           java-version: '11'
 
-      - name: Locate preinstalled Android SDK and NDK
+      - name: Locate preinstalled Android SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -52,15 +52,11 @@ jobs:
           [[ -d "$SDK_ROOT/cmdline-tools" ]] || { echo "::error title=Android SDK missing::No command-line tools directory under $SDK_ROOT"; exit 2; }
           SDK_MANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print | sort -V | tail -n 1)"
           [[ -x "$SDK_MANAGER" ]] || { echo "::error title=sdkmanager missing::Could not find sdkmanager under $SDK_ROOT/cmdline-tools"; exit 2; }
-          NDK_ROOT="${ANDROID_NDK_HOME:-$SDK_ROOT/ndk/27.3.13750724}"
-          [[ -x "$NDK_ROOT/ndk-build" ]] || { echo "::error title=Android NDK missing::No ndk-build under $NDK_ROOT"; exit 2; }
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
           echo "$(dirname "$SDK_MANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "Using Android SDK $SDK_ROOT and NDK $NDK_ROOT"
+          echo "Using Android SDK $SDK_ROOT"
           "$SDK_MANAGER" --version
 
       - name: Install Android API 19 build and emulator packages
@@ -75,6 +71,7 @@ jobs:
             'platform-tools' \
             'platforms;android-29' \
             'build-tools;29.0.3' \
+            'ndk;21.4.7075529' \
             'emulator' \
             'system-images;android-19;default;x86' > "$RUNNER_TEMP/android-sdk-install.log" 2>&1
           INSTALL_STATUS=$?
@@ -85,6 +82,10 @@ jobs:
             echo "::error title=Android SDK package installation failed::$SUMMARY"
             exit "$INSTALL_STATUS"
           fi
+          NDK_ROOT="$ANDROID_HOME/ndk/21.4.7075529"
+          [[ -x "$NDK_ROOT/ndk-build" ]] || { echo "::error title=Android NDK missing::ndk-build not found under $NDK_ROOT"; exit 2; }
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Set up Go 1.27.5
         uses: actions/setup-go@v6
