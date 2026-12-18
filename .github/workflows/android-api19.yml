@@ -160,27 +160,118 @@ jobs:
 
       - name: Smoke-test install and launch on Android 4.4.4 API 19
         id: api19_smoke
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 19
-          target: default
-          arch: x86
-          avd-name: api19-smoke-test
-          emulator-boot-timeout: 600
-          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none -verbose -show-kernel
-          disable-animations: true
-          pre-emulator-launch-script: >-
-            mkdir -p "$GITHUB_WORKSPACE/build"; AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"; { echo "Kernel: $(uname -a)"; echo "Runner identity:"; id; echo "KVM device:"; ls -l /dev/kvm || true; echo "Emulator version:"; "$ANDROID_HOME/emulator/emulator" -version || true; echo "Acceleration check:"; "$ANDROID_HOME/emulator/emulator" -accel-check || true; echo "AVD config:"; cat "$AVD_HOME/api19-smoke-test.avd/config.ini" || true; } 2>&1 | tee "$GITHUB_WORKSPACE/build/api19-emulator-preflight.log"
-          script: |
-            APK="$GITHUB_WORKSPACE/build/android-release/app/build/outputs/apk/debug/app-debug.apk"
-            adb install -r "$APK"
-            START_OUTPUT="$(adb shell am start -W -n com.kitkatvpn.client/.MainActivity)"
-            printf '%s\n' "$START_OUTPUT"
-            printf '%s\n' "$START_OUTPUT" | grep -F 'Status: ok'
-            adb logcat -d -s AndroidRuntime:E | tee "$GITHUB_WORKSPACE/build/api19-android-runtime.log"
-            if grep -F 'FATAL EXCEPTION' "$GITHUB_WORKSPACE/build/api19-android-runtime.log"; then
-              exit 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="$GITHUB_WORKSPACE/build"
+          AVD_NAME='api19-smoke-test'
+          AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          EMULATOR="$ANDROID_HOME/emulator/emulator"
+          EMULATOR_LOG="$ARTIFACT_DIR/api19-emulator.log"
+          mkdir -p "$ARTIFACT_DIR" "$AVD_HOME"
+          export ANDROID_AVD_HOME="$AVD_HOME"
+          touch "$EMULATOR_LOG" "$ARTIFACT_DIR/api19-emulator-boot-failure.txt" \
+            "$ARTIFACT_DIR/api19-acceleration-check.log" "$ARTIFACT_DIR/api19-avd-create.log" \
+            "$ARTIFACT_DIR/api19-android-runtime.log"
+
+          {
+            echo "Kernel: $(uname -a)"
+            echo "Runner identity: $(id)"
+            echo "KVM device:"
+            ls -l /dev/kvm || true
+            echo "Emulator version:"
+            "$EMULATOR" -version || true
+          } > "$ARTIFACT_DIR/api19-emulator-preflight.log" 2>&1
+          cat "$ARTIFACT_DIR/api19-emulator-preflight.log"
+          "$EMULATOR" -accel-check > "$ARTIFACT_DIR/api19-acceleration-check.log" 2>&1 || true
+          cat "$ARTIFACT_DIR/api19-acceleration-check.log"
+
+          set +e
+          printf 'no\n' | avdmanager create avd --force -n "$AVD_NAME" \
+            --package 'system-images;android-19;default;x86' > "$ARTIFACT_DIR/api19-avd-create.log" 2>&1
+          AVD_CREATE_STATUS=$?
+          set -e
+          cat "$ARTIFACT_DIR/api19-avd-create.log"
+          if [ "$AVD_CREATE_STATUS" -ne 0 ]; then
+            SUMMARY="$(tail -n 30 "$ARTIFACT_DIR/api19-avd-create.log" | tr '\n' ' ' | cut -c1-3000)"
+            echo "::error title=API 19 AVD creation failed::$SUMMARY"
+            exit "$AVD_CREATE_STATUS"
+          fi
+          cat "$AVD_HOME/$AVD_NAME.avd/config.ini" >> "$ARTIFACT_DIR/api19-emulator-preflight.log" 2>/dev/null || true
+
+          ACCEL_ARGS=()
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            ACCEL_ARGS=(-accel off)
+            echo "KVM unavailable; starting the emulator without hardware acceleration."
+          else
+            echo "KVM is accessible; using the emulator's default acceleration mode."
+          fi
+
+          adb start-server
+          "$EMULATOR" -port 5554 -avd "$AVD_NAME" \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -camera-back none -camera-front none \
+            -verbose -show-kernel "${ACCEL_ARGS[@]}" > "$EMULATOR_LOG" 2>&1 &
+          EMULATOR_PID=$!
+          cleanup_emulator() {
+            timeout 10s adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+            kill "$EMULATOR_PID" >/dev/null 2>&1 || true
+            wait "$EMULATOR_PID" >/dev/null 2>&1 || true
+          }
+          trap cleanup_emulator EXIT
+
+          BOOT_DEADLINE=$((SECONDS + 600))
+          BOOTED=0
+          while (( SECONDS < BOOT_DEADLINE )); do
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "Emulator process exited before Android completed boot."
+              break
             fi
+            DEVICE_STATE="$(adb -s emulator-5554 get-state 2>/dev/null || true)"
+            if [[ "$DEVICE_STATE" == 'device' ]]; then
+              BOOT_COMPLETED="$(timeout 15s adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
+              if [[ "$BOOT_COMPLETED" == '1' ]]; then
+                BOOTED=1
+                break
+              fi
+            fi
+            sleep 5
+          done
+
+          if (( BOOTED == 0 )); then
+            {
+              echo "API 19 emulator did not report sys.boot_completed=1 within 600 seconds."
+              echo "Emulator PID alive: $(kill -0 "$EMULATOR_PID" 2>/dev/null && echo yes || echo no)"
+              echo "ADB devices:"
+              adb devices -l || true
+              echo "Emulator process:"
+              ps -eo pid,ppid,stat,cmd | grep -E '[e]mulator.*api19-smoke-test|[q]emu-system' || true
+              echo "Last 120 emulator log lines:"
+              tail -n 120 "$EMULATOR_LOG" || true
+            } > "$ARTIFACT_DIR/api19-emulator-boot-failure.txt" 2>&1
+            cat "$ARTIFACT_DIR/api19-emulator-boot-failure.txt"
+            SUMMARY="$(tail -n 30 "$EMULATOR_LOG" | tr '\n' ' ' | cut -c1-3000)"
+            SUMMARY="${SUMMARY//%/%25}"
+            SUMMARY="${SUMMARY//$'\r'/%0D}"
+            SUMMARY="${SUMMARY//::/%3A%3A}"
+            if [[ -z "$SUMMARY" ]]; then SUMMARY='Emulator log was empty; see the uploaded boot-failure diagnostics.'; fi
+            echo "::error title=Android 4.4.4 emulator failed to boot::$SUMMARY"
+            exit 1
+          fi
+
+          adb -s emulator-5554 shell input keyevent 82
+          adb -s emulator-5554 shell settings put global window_animation_scale 0.0
+          adb -s emulator-5554 shell settings put global transition_animation_scale 0.0
+          adb -s emulator-5554 shell settings put global animator_duration_scale 0.0
+          APK="$GITHUB_WORKSPACE/build/android-release/app/build/outputs/apk/debug/app-debug.apk"
+          adb -s emulator-5554 install -r "$APK"
+          START_OUTPUT="$(adb -s emulator-5554 shell am start -W -n com.kitkatvpn.client/.MainActivity)"
+          printf '%s\n' "$START_OUTPUT"
+          printf '%s\n' "$START_OUTPUT" | grep -F 'Status: ok'
+          adb -s emulator-5554 logcat -d -s AndroidRuntime:E | tee "$ARTIFACT_DIR/api19-android-runtime.log"
+          if grep -F 'FATAL EXCEPTION' "$ARTIFACT_DIR/api19-android-runtime.log"; then
+            exit 1
+          fi
 
       - name: Record API 19 smoke-test outcome
         if: always() && steps.apk_build.conclusion == 'success'
@@ -212,6 +303,10 @@ jobs:
             build/apk-badging.txt
             build/api19-android-runtime.log
             build/api19-emulator-preflight.log
+            build/api19-emulator.log
+            build/api19-emulator-boot-failure.txt
+            build/api19-acceleration-check.log
+            build/api19-avd-create.log
             build/api19-smoke-status.txt
           if-no-files-found: warn
           retention-days: 30
