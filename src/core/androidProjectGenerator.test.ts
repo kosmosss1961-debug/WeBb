@@ -66,6 +66,8 @@ test('generates an API 19 VpnService project reflecting custom config and profil
   assert.ok(nativeBuild.includes('libhev-socks5-tunnel.so'));
   assert.ok(nativeBuild.includes('WireGuard Android JNI backend'));
   assert.ok(nativeBuild.includes('Go 1.27+'));
+  assert.ok(nativeBuild.includes('CGO_ENABLED=1 CC="$ANDROID_CC"'));
+  assert.ok(nativeBuild.includes('-checklinkname=0'));
   assert.ok(nativeBuild.includes('TARGET_ABI="x86"'));
   assert.equal(nativeBuild.includes('badvpn'), false);
 

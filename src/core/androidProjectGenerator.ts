@@ -3541,8 +3541,8 @@ if [ "$BUILD_XRAY" = "true" ]; then
     mkdir -p "$JNI_DIR" "$OUT_DIR"
     (
       cd "$XRAY_DIR"
-      env GOOS=android GOARCH="$GOARCH" GOARM="$GOARM" CGO_ENABLED=0 \\
-        go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" \\
+      env GOOS=android GOARCH="$GOARCH" GOARM="$GOARM" CGO_ENABLED=1 CC="$ANDROID_CC" \\
+        go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -checklinkname=0" \\
           -o "$OUT_DIR/libxray.so" ./main
     )
     cp "$OUT_DIR/libxray.so" "$JNI_DIR/libxray.so"
