@@ -1,0 +1,6 @@
+{
+  "name": "KitKatVPN Studio",
+  "description": "Полноценный генератор и конструктор реального многопротокольного VPN-клиента для Android 4.4.4 (API 19) с рабочим исходным кодом, парсером конфигураций и экспортом Gradle-проекта.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
