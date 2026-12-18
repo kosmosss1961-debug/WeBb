@@ -66,9 +66,9 @@ export function BuildSettingsView({
   const buildCommands = [
     {
       id: 'native',
-      label: '1. Собрать нативные бинарники и скачать cacert.pem',
+      label: '1. Собрать доступные native engines и скачать cacert.pem',
       command:
-        'export ANDROID_NDK_HOME=/путь/к/android-ndk-r21e\nchmod +x scripts/build-native.sh scripts/build-apk.sh\n./scripts/build-native.sh',
+        'export ANDROID_NDK_HOME=/путь/к/android-ndk\ngo version\nchmod +x scripts/build-native.sh scripts/build-apk.sh\n./scripts/build-native.sh',
     },
     {
       id: 'apk',
@@ -252,7 +252,7 @@ export function BuildSettingsView({
                 <span>
                   <span className="font-medium text-[#F3F4F6]">Включить TLS 1.2 (SslCompatHelper)</span>
                   <span className="block text-xs text-[#8B93A4]">
-                    В KitKat TLS 1.2 присутствует в OpenSSL 1.0.1e, но выключен по умолчанию.
+                    Включает TLS 1.2 для Java HTTPS-клиентов; не меняет TLS внутри Go/Xray, WireGuard или внешнего OpenVPN backend.
                   </span>
                 </span>
               </label>
@@ -272,20 +272,9 @@ export function BuildSettingsView({
                 </span>
               </label>
 
-              <label className="flex cursor-pointer items-start gap-2.5">
-                <input
-                  type="checkbox"
-                  checked={config.enableKillSwitchRoutes}
-                  onChange={(e) => update('enableKillSwitchRoutes', e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-[#2F7CF6]"
-                />
-                <span>
-                  <span className="font-medium text-[#F3F4F6]">Жёсткие маршруты 0.0.0.0/1 + 128.0.0.0/1</span>
-                  <span className="block text-xs text-[#8B93A4]">
-                    Перекрывает системный шлюз и снижает риск утечки трафика мимо tun0.
-                  </span>
-                </span>
-              </label>
+              <p className="text-xs leading-relaxed text-[#8B93A4]">
+                Android 4.4.4 API 19 не даёт стороннему приложению включить системный VPN lockdown; при остановке VPN ОС может вернуть трафик в обычную сеть.
+              </p>
 
               <label className="flex cursor-pointer items-start gap-2.5">
                 <input
@@ -326,10 +315,10 @@ export function BuildSettingsView({
             <div className="mt-3 grid gap-2 sm:grid-cols-2 text-sm text-[#D1D5DB]">
               {(
                 [
-                  ['openvpn', 'OpenVPN 2.5 (libovpn.so)'],
-                  ['tun2socks', 'badvpn-tun2socks (libtun2socks.so)'],
-                  ['wireguard', 'WireGuard userspace (libwg.so)'],
-                  ['xray', 'Xray-core VLESS/Trojan/VMess (libxray.so)'],
+                  ['openvpn', 'OpenVPN adapter (not included)'],
+                  ['tun2socks', 'HEV SOCKS5 tunnel (libhev-socks5-tunnel.so)'],
+                  ['wireguard', 'WireGuard Android JNI (libwg-go.so)'],
+                  ['xray', 'Xray-core (Go 1.27+, libxray.so)'],
                 ] as const
               ).map(([key, label]) => (
                 <label key={key} className="flex cursor-pointer items-center gap-2">
@@ -337,12 +326,16 @@ export function BuildSettingsView({
                     type="checkbox"
                     checked={config.includeProtocols[key]}
                     onChange={() => toggleProtocol(key)}
-                    className="h-4 w-4 accent-[#2F7CF6]"
+                    disabled={key === 'openvpn'}
+                    className="h-4 w-4 accent-[#2F7CF6] disabled:opacity-40"
                   />
                   <span className="text-xs font-medium text-[#E5E7EB]">{label}</span>
                 </label>
               ))}
             </div>
+            <p className="mt-3 text-xs leading-relaxed text-[#8B93A4]">
+              OpenVPN пока не имеет Android TUN/protect adapter и не подключается. L2TP/IPsec открывает системные настройки, где профиль создаётся вручную. WireGuard и Xray требуют native build и проверки на целевом устройстве.
+            </p>
           </div>
         </section>
 

@@ -78,13 +78,11 @@ export interface AndroidBuildConfig {
   bundleMozillaCa: boolean;
   enableBootAutoStart: boolean;
   enableReconnectBackoff: boolean;
-  enableKillSwitchRoutes: boolean;
   includeProtocols: {
     openvpn: boolean;
     tun2socks: boolean;
     wireguard: boolean;
     xray: boolean;
-    l2tp: boolean;
   };
 }
 

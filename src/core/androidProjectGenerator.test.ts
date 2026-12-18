@@ -17,7 +17,7 @@ test('validates Java package names and IPv4 addresses', () => {
   assert.equal(validateIpv4('not-an-ip'), false);
 });
 
-test('generates real API 19 VpnService project reflecting custom config and profiles', () => {
+test('generates an API 19 VpnService project reflecting custom config and profiles', () => {
   const ss = parseVpnInput(
     buildShadowsocksUri('aes-256-gcm', 'pw', '198.51.100.10', 8388, 'Test SS'),
   ).profile!;
@@ -38,20 +38,46 @@ test('generates real API 19 VpnService project reflecting custom config and prof
   assert.ok(byPath.has('app/src/main/AndroidManifest.xml'));
   assert.ok(byPath.has('app/src/main/java/org/custom/kvpn/UniversalVpnService.java'));
   assert.ok(byPath.has('app/src/main/java/org/custom/kvpn/net/SslCompatHelper.java'));
-  assert.ok(byPath.has('app/src/main/java/org/custom/kvpn/net/TunBridge.java'));
+  assert.ok(byPath.has('app/src/main/java/hev/htproxy/TProxyService.java'));
+  assert.ok(byPath.has('app/src/main/java/org/custom/kvpn/net/WireGuardNative.java'));
   assert.ok(byPath.has('app/src/main/java/org/custom/kvpn/receiver/BootReceiver.java'));
   assert.ok(byPath.has('app/src/main/res/values/colors.xml'));
   assert.ok(byPath.has('app/src/main/res/drawable/bg_happ_power_idle.xml'));
   assert.ok(byPath.has('app/src/main/res/drawable/bg_happ_power_active.xml'));
   assert.ok(byPath.has('app/src/main/res/drawable/bg_happ_card.xml'));
   assert.ok(byPath.has('scripts/build-native.sh'));
+  assert.ok(byPath.has('scripts/build-apk.sh'));
   assert.ok(byPath.has('app/src/main/assets/profiles/index.json'));
+
+  const apkBuild = byPath.get('scripts/build-apk.sh')!;
+  assert.ok(apkBuild.includes('ANDROID_HOME:-${ANDROID_SDK_ROOT:-}'));
+  assert.ok(apkBuild.includes('--no-daemon assembleDebug'));
+
+  const nativeBuild = byPath.get('scripts/build-native.sh')!;
+  assert.ok(nativeBuild.includes('HEV_REV=f07a24852ef48b90173d2621633e798db0365e75'));
+  assert.ok(nativeBuild.includes('copy_required_license'));
+  assert.ok(nativeBuild.includes('copy_go_module_licenses'));
+  assert.ok(nativeBuild.includes('libhev-socks5-tunnel.so'));
+  assert.ok(nativeBuild.includes('WireGuard Android JNI backend'));
+  assert.ok(nativeBuild.includes('Go 1.27+'));
+  assert.ok(nativeBuild.includes('TARGET_ABI="x86"'));
+  assert.equal(nativeBuild.includes('badvpn'), false);
+
+  const wireGuardNative = byPath.get('app/src/main/java/org/custom/kvpn/net/WireGuardNative.java')!;
+  assert.ok(wireGuardNative.includes('System.loadLibrary("wg-go")'));
+  assert.ok(wireGuardNative.includes('wgTurnOn(String interfaceName, int tunFd, String settings)'));
 
   const manifest = byPath.get('app/src/main/AndroidManifest.xml')!;
   assert.ok(manifest.includes('package="org.custom.kvpn"'));
+  assert.ok(
+    manifest.includes(
+      '<service\n            android:name=".UniversalVpnService"\n            android:exported="true"\n            android:permission="android.permission.BIND_VPN_SERVICE">',
+    ),
+  );
   assert.ok(manifest.includes('android.permission.BIND_VPN_SERVICE'));
   assert.ok(manifest.includes('RECEIVE_BOOT_COMPLETED'));
   assert.ok(manifest.includes('extractNativeLibs="true"'));
+  assert.ok(manifest.includes('<data android:scheme="l2tp" />'));
 
   const gradle = byPath.get('app/build.gradle')!;
   assert.ok(gradle.includes('minSdkVersion 19'));
@@ -63,7 +89,17 @@ test('generates real API 19 VpnService project reflecting custom config and prof
   const vpnService = byPath.get('app/src/main/java/org/custom/kvpn/UniversalVpnService.java')!;
   assert.ok(vpnService.includes('extends VpnService'));
   assert.ok(vpnService.includes('builder.establish()'));
-  assert.ok(vpnService.includes('addRoute("0.0.0.0", 1)'));
+  assert.ok(vpnService.includes('addIpv4RoutesExcludingEndpoint(builder, endpointAddresses)'));
+  assert.ok(vpnService.includes('addIpv6RoutesExcludingEndpoint(builder, endpointAddresses)'));
+  assert.ok(vpnService.includes('addWireGuardRoutes(builder, profile, endpointAddresses)'));
+  assert.ok(vpnService.includes('addIpv4Range(builder, 0L, 0x7effffffL, excluded)'));
+  assert.ok(vpnService.includes('addIpv4Range(builder, 0x80000000L, 0xffffffffL, excluded)'));
+
+  const tunnelEngine = byPath.get('app/src/main/java/org/custom/kvpn/TunnelEngine.java')!;
+  assert.ok(tunnelEngine.includes('OpenVPN Android adapter'));
+  assert.ok(tunnelEngine.includes('WireGuardNative.wgTurnOn'));
+  assert.ok(tunnelEngine.includes('vpnService.protect(socketV4)'));
+  assert.ok(tunnelEngine.includes('TProxyService.TProxyStartService'));
 
   const profilesJson = JSON.parse(byPath.get('app/src/main/assets/profiles/index.json')!);
   assert.equal(profilesJson.length, 1);

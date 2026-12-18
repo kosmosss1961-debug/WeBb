@@ -21,7 +21,7 @@ test('parses Shadowsocks SIP002 URI accurately', () => {
   assert.ok(res.checks.some((c) => c.severity === 'ok' && c.id === 'ss-cipher-ok'));
 });
 
-test('parses OpenVPN config and flags TLS 1.3 incompatibility on Android 4.4.4', () => {
+test('parses OpenVPN config and flags the missing Android adapter on API 19', () => {
   const ovpn = `client
 dev tun
 proto tcp
@@ -36,7 +36,9 @@ compress lz4-v2`;
   assert.equal(res.profile.transport, 'tcp');
   assert.equal(res.profile.port, 443);
   assert.equal(res.profile.tlsVersionMin, '1.3');
-  assert.ok(res.checks.some((c) => c.id === 'ovpn-tls13' && c.severity === 'error'));
+  assert.ok(res.checks.some((c) => c.id === 'ovpn-tls13' && c.severity === 'warning'));
+  assert.ok(res.checks.some((c) => c.id === 'ovpn-tun' && c.severity === 'error'));
+  assert.ok(res.checks.some((c) => c.id === 'ovpn-tun' && c.recommendation?.includes('Android-aware')));
   assert.ok(res.checks.some((c) => c.id === 'ovpn-lz4' && c.severity === 'warning'));
   assert.ok(res.checks.some((c) => c.id === 'ovpn-ca' && c.severity === 'warning'));
 });
@@ -107,6 +109,25 @@ test('parses SOCKS5 and VMess URIs', () => {
   assert.equal(vmessRes.profile?.protocol, 'vmess');
   assert.equal(vmessRes.profile?.server, '198.51.100.40');
   assert.ok(vmessRes.checks.some((c) => c.id === 'vmess-time'));
+});
+
+test('parses L2TP/IPsec PSK URI and reusable exported profile text', () => {
+  const uri = 'l2tp://vpn.example.org?psk=shared-secret&username=alice&password=secret#Office';
+  const parsed = parseVpnInput(uri);
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.profile?.protocol, 'l2tp_ipsec');
+  assert.equal(parsed.profile?.server, 'vpn.example.org');
+  assert.equal(parsed.profile?.ipsecPsk, 'shared-secret');
+  assert.equal(parsed.profile?.username, 'alice');
+  assert.equal(parsed.profile?.password, 'secret');
+  assert.ok(parsed.checks.some((check) => check.id === 'l2tp-native' && check.severity === 'warning'));
+
+  const exported = exportProfileConfig(parsed.profile!);
+  assert.ok(exported.content.includes('server=vpn.example.org'));
+  const reparsed = parseVpnInput(exported.content);
+  assert.equal(reparsed.error, null);
+  assert.equal(reparsed.profile?.protocol, 'l2tp_ipsec');
+  assert.equal(reparsed.profile?.ipsecPsk, 'shared-secret');
 });
 
 test('rejects empty or unrecognized input with clear Russian error', () => {

@@ -265,7 +265,13 @@ export function CompatibilityView({
                     <td className="px-4 py-3 whitespace-nowrap">
                       <SeverityLabel
                         severity={item.api19Status}
-                        text={item.api19Status === 'ok' ? 'Нативно' : 'С условиями'}
+                        text={
+                          item.api19Status === 'ok'
+                            ? 'Нативно'
+                            : item.api19Status === 'error'
+                              ? 'Не подключается'
+                              : 'С условиями'
+                        }
                       />
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-[#CBD5E1]">

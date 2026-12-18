@@ -9,7 +9,7 @@ import type {
 export const PROTOCOL_LABELS: Record<VpnProtocol, string> = {
   openvpn: 'OpenVPN',
   shadowsocks: 'Shadowsocks',
-  socks5: 'SOCKS5 + tun2socks',
+  socks5: 'SOCKS5 + HEV tunnel',
   wireguard: 'WireGuard (userspace)',
   vless: 'VLESS (Xray-core)',
   trojan: 'Trojan (Xray-core)',
@@ -21,81 +21,81 @@ export const PROTOCOL_SUPPORT_MATRIX: ProtocolSupportInfo[] = [
   {
     protocol: 'openvpn',
     label: 'OpenVPN (TUN/UDP и TCP)',
-    engineBinary: 'libovpn.so (OpenVPN 2.5 + OpenSSL 1.1.1)',
-    api19Status: 'ok',
-    api19Summary: 'Полная работа через VpnService + protect()',
-    kernelNote: 'Использует системный интерфейс /dev/tun, доступный в Android 4.4.4.',
-    tlsNote: 'Собранный OpenSSL 1.1.1 обходит устаревший OpenSSL 1.0.1e прошивки.',
+    engineBinary: 'OpenVPN Android adapter отсутствует',
+    api19Status: 'error',
+    api19Summary: 'Невозможно подключить: в проекте отсутствует Android-aware OpenVPN adapter для TUN fd и protect().',
+    kernelNote: 'Обычный OpenVPN 2.x не может сам открыть TUN, созданный VpnService; нужен JNI/Android adapter и обработка protect().',
+    tlsNote: 'TLS зависит от выбранной нативной сборки OpenVPN; системный TLS helper её не меняет.',
     ramEstimateMb: '12–24 МБ',
   },
   {
     protocol: 'shadowsocks',
     label: 'Shadowsocks (AEAD / Stream)',
-    engineBinary: 'libsslocal.so + libtun2socks.so',
-    api19Status: 'ok',
-    api19Summary: 'Полная работа через tun2socks + VpnService',
-    kernelNote: 'Потоки перенаправляются через badvpn-tun2socks и защищённый UDP/TCP-сокет.',
-    tlsNote: 'Классические шифры aes-256-gcm и chacha20-ietf-poly1305 работают без системного TLS.',
-    ramEstimateMb: '10–20 МБ',
+    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
+    api19Status: 'warning',
+    api19Summary: 'Xray создаёт локальный SOCKS5, HEV передаёт TUN fd через JNI; нужны нативные сборки.',
+    kernelNote: 'В проекте используется Xray outbound и HEV SOCKS5 tunnel с IPv4/IPv6 и UDP relay.',
+    tlsNote: 'Зависит от метода Shadowsocks и версии Xray; системный OpenSSL для шифрования SS не используется.',
+    ramEstimateMb: '20–45 МБ',
   },
   {
     protocol: 'socks5',
     label: 'SOCKS5 прокси через TUN',
-    engineBinary: 'libtun2socks.so (badvpn)',
-    api19Status: 'ok',
-    api19Summary: 'Нативная маршрутизация всего трафика устройства',
-    kernelNote: 'Передаёт дескриптор tun0 в badvpn-tun2socks с локальным DNS-резолвером pdnsd/udpgw.',
-    tlsNote: 'Транспорт без TLS; для защиты трафика используйте поверх SSH/TLS-туннеля.',
-    ramEstimateMb: '6–12 МБ',
+    engineBinary: 'libhev-socks5-tunnel.so (JNI)',
+    api19Status: 'warning',
+    api19Summary: 'HEV принимает TUN fd напрямую и поддерживает SOCKS5 UDP и логин/пароль.',
+    kernelNote: 'Адрес прокси исключается из маршрутов VPN, чтобы соединение с самим сервером не зацикливалось.',
+    tlsNote: 'SOCKS5 не шифрует соединение до прокси; используйте доверенную сеть или защищённый upstream.',
+    ramEstimateMb: '8–20 МБ',
   },
   {
     protocol: 'wireguard',
     label: 'WireGuard (userspace)',
-    engineBinary: 'libwg.so (wireguard-go, GOARM=7)',
+    engineBinary: 'libwg-go.so (wireguard-android JNI backend)',
     api19Status: 'warning',
-    api19Summary: 'Работает в userspace (в ядре 3.4/3.10 модуля нет)',
-    kernelNote: 'Ядро Android 4.4.4 не содержит WireGuard; требуется кросс-компиляция wireguard-go через NDK r21e.',
-    tlsNote: 'Собственная криптография Noise IK / ChaCha20-Poly1305, системный OpenSSL не нужен.',
+    api19Summary: 'Нужен userspace wireguard-go; конфигурация подаётся через UAPI, TUN fd — из VpnService.',
+    kernelNote: 'Ядро Android 4.4.4 не содержит WireGuard; сборка и запуск нативного бинарника обязательны.',
+    tlsNote: 'Noise IK / ChaCha20-Poly1305; системный OpenSSL не используется.',
     ramEstimateMb: '24–40 МБ',
   },
   {
     protocol: 'vless',
     label: 'VLESS (Xray-core)',
-    engineBinary: 'libxray.so (GOARM=7, CGO_ENABLED=0)',
+    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
     api19Status: 'warning',
-    api19Summary: 'Работает через внешний бинарник Xray + tun2socks',
-    kernelNote: 'Статический ARMv7 бинарник Go запускается из nativeLibraryDir (обход флага noexec на /data/data).',
-    tlsNote: 'Обязательно подключите актуальный cacert.pem: корневой сертификат DST Root CA X3 в KitKat истёк.',
+    api19Summary: 'Xray outbound направлен в HEV через локальный SOCKS5; нужны совместимые ARMv7/x86 binaries.',
+    kernelNote: 'Xray server address фиксируется на IP до создания VPN-маршрутов, чтобы исключить самозацикливание.',
+    tlsNote: 'Встроенный стек Go; для проверки сертификатов нужен Mozilla CA bundle и верное системное время.',
     ramEstimateMb: '38–65 МБ',
   },
   {
     protocol: 'trojan',
     label: 'Trojan (Xray-core)',
-    engineBinary: 'libxray.so (GOARM=7, CGO_ENABLED=0)',
+    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
     api19Status: 'warning',
-    api19Summary: 'Работает со встроенным TLS-стеком Go и cacert.pem',
-    kernelNote: 'Требует libtun2socks.so для захвата всего трафика с tun0 в локальный SOCKS5-порт Xray.',
-    tlsNote: 'Go использует собственный TLS 1.2/1.3, но для проверки сертификатов нужен свежий CA-бандл.',
+    api19Summary: 'Нативный Xray + HEV userspace tunnel; результат зависит от доступности и версии обоих engines.',
+    kernelNote: 'HEV получает системный TUN fd; адрес VPN-сервера обходится через физическую сеть.',
+    tlsNote: 'Используется Go TLS, а не TLS 1.2 patch системного Android.',
     ramEstimateMb: '38–65 МБ',
   },
   {
     protocol: 'vmess',
     label: 'VMess (Xray-core)',
-    engineBinary: 'libxray.so (GOARM=7, CGO_ENABLED=0)',
+    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
     api19Status: 'warning',
-    api19Summary: 'Требуется точная синхронизация времени устройства',
-    kernelNote: 'На старых телефонах с Android 4.4.4 часто сбита дата/время — AEAD VMess отклонит соединение при дрейфе > 90 сек.',
-    tlsNote: 'Встроенный стек Go обходит ограничения OpenSSL 1.0.1e.',
+    api19Summary: 'Нативный Xray + HEV; требуется синхронизация часов и собранные binaries для ABI устройства.',
+    kernelNote: 'VMess идёт через локальный SOCKS inbound Xray и HEV TUN adapter.',
+    tlsNote: 'Встроенный Go TLS; сертификаты требуют актуального CA bundle.',
     ramEstimateMb: '38–65 МБ',
   },
   {
     protocol: 'l2tp_ipsec',
     label: 'L2TP / IPsec PSK',
     engineBinary: 'Встроенный стек Android 4.4.4 (racoon / mtpd)',
-    api19Status: 'ok',
-    api19Summary: 'Поддерживается самой ОС в настройках VPN',
-    kernelNote: 'Не требует сторонних бинарников; приложение подготавливает параметры и открывает системный экран VPN.',
-    tlsNote: 'На современных серверах часто отключены устаревшие шифры SHA1/3DES/DH-Group2.',
+    api19Status: 'warning',
+    api19Summary: 'ОС поддерживает L2TP/IPsec, но публичный API не позволяет приложению создать системный профиль.',
+    kernelNote: 'Приложение показывает данные профиля и открывает системные настройки; профиль нужно создать вручную.',
+    tlsNote: 'Проверьте, что сервер разрешает совместимые с KitKat наборы IKEv1/IPsec.',
     ramEstimateMb: '0–4 МБ',
   },
 ];
@@ -278,25 +278,27 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
     case 'openvpn': {
       checks.push({
         id: 'ovpn-tun',
-        title: 'Интерфейс TUN и VpnService',
-        severity: 'ok',
-        detail: 'Android 4.4.4 (API 19) полностью поддерживает VpnService.Builder + /dev/tun и защиту сокета через protect().',
+        title: 'OpenVPN Android adapter отсутствует',
+        severity: 'error',
+        detail: 'API 19 поддерживает VpnService TUN, но сгенерированный проект пока не передаёт этот fd в OpenVPN и не интегрирует VpnService.protect() для его сокетов.',
+        recommendation: 'Нужен проверенный Android-aware OpenVPN JNI backend; обычного libovpn.so/CLI недостаточно.',
       });
 
       if (profile.tlsVersionMin === '1.3') {
         checks.push({
           id: 'ovpn-tls13',
           title: 'Требуется TLS 1.3',
-          severity: 'error',
-          detail: 'Системный OpenSSL 1.0.1e в Android 4.4.4 не поддерживает TLS 1.3.',
-          recommendation: 'Понизьте tls-version-min до 1.2 либо собирайте libovpn.so со встроенным OpenSSL 1.1.1/3.x.',
+          severity: 'warning',
+          detail: 'TLS 1.3 зависит от TLS-библиотеки Android-aware OpenVPN backend; SslCompatHelper не изменяет встроенный TLS OpenVPN.',
+          recommendation: 'Используйте OpenVPN backend со встроенным TLS 1.3 либо согласуйте с сервером TLS 1.2.'
         });
       } else {
         checks.push({
           id: 'ovpn-tls12',
           title: 'Совместимость TLS',
-          severity: 'ok',
-          detail: `Минимальная версия TLS: ${profile.tlsVersionMin || 'не задана (по умолчанию 1.0/1.2)'}. Поддерживается встроенным OpenSSL.`,
+          severity: 'warning',
+          detail: `Минимальная версия TLS: ${profile.tlsVersionMin || 'не задана'}. Поддержка зависит от TLS-библиотеки выбранного OpenVPN backend и ещё не подтверждена сборкой этого проекта.`,
+          recommendation: 'Проверьте минимальную версию TLS и набор шифров в интегрированном OpenVPN backend.',
         });
       }
 
@@ -305,8 +307,8 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
           id: 'ovpn-cipher',
           title: 'AEAD-шифр OpenVPN',
           severity: 'warning',
-          detail: `Указан современный шифр ${profile.cipher}. Он работает в OpenVPN 2.4+, но старые сборки 2.3 его не поймут.`,
-          recommendation: 'Собирайте libovpn.so из OpenVPN 2.5.x через scripts/build-native.sh.',
+          detail: `Указан современный шифр ${profile.cipher}; он должен поддерживаться версией OpenVPN и криптографической библиотекой backend.`,
+          recommendation: 'Проверьте конкретную сборку Android-aware OpenVPN backend; build-native.sh пока его не создаёт.',
         });
       }
 
@@ -359,7 +361,7 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
           id: 'ss-cipher-ok',
           title: 'Шифр полностью совместим',
           severity: 'ok',
-          detail: `Шифр ${profile.cipher} поддерживается нативными сборками libsslocal.so и Xray-core на ARMv7-a.`,
+          detail: `Шифр ${profile.cipher} поддерживается выбранной нативной сборкой Xray-core; формат параметров должен соответствовать поддерживаемому Xray protocol.`,
         });
       } else {
         checks.push({
@@ -371,10 +373,11 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
       }
 
       checks.push({
-        id: 'ss-tun2socks',
-        title: 'Требуется tun2socks',
-        severity: 'ok',
-        detail: 'Перехват трафика реализуется через VpnService + badvpn-tun2socks, подключённый к локальному SOCKS5 порту 10808.',
+        id: 'ss-tunnel',
+        title: 'Xray + HEV data plane',
+        severity: 'warning',
+        detail: 'Проект конфигурирует Xray как Shadowsocks outbound и HEV SOCKS5 tunnel для передачи пакетов из TUN; APK должен содержать обе совместимые native libraries.',
+        recommendation: 'Проверьте наличие libxray.so и libhev-socks5-tunnel.so для ABI устройства и протестируйте UDP/IPv6 на реальном Android 4.4.4.',
       });
       break;
     }
@@ -382,9 +385,10 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
     case 'socks5': {
       checks.push({
         id: 'socks5-tun',
-        title: 'Поддержка tun2socks',
-        severity: 'ok',
-        detail: 'Прямая передача дескриптора tun0 в libtun2socks.so работает стабильно на всех устройствах Android 4.4.4.',
+        title: 'Требуется HEV native tunnel',
+        severity: 'warning',
+        detail: 'Java вызывает JNI для передачи TUN fd в HEV; репозиторий не содержит нативную библиотеку и согласованную JNI-регистрацию.',
+        recommendation: 'Соберите HEV для каждого Android ABI, упакуйте libhev-socks5-tunnel.so и проверьте подключение на устройстве.',
       });
       checks.push({
         id: 'socks5-plain',
@@ -401,9 +405,18 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
         id: 'wg-userspace',
         title: 'Userspace-реализация обязательна',
         severity: 'warning',
-        detail: 'Ядро Linux 3.4/3.10 в Android 4.4.4 не поддерживает kernel-модуль WireGuard.',
-        recommendation: 'Включите флаг WireGuard в проекте — будет использован wireguard-go (ARMv7) с защитой сокетов.',
+        detail: 'Требуются собранная libwg-go.so с Android JNI bridge, совместимый ABI и передача TUN fd; эти условия нельзя проверить в веб-парсере.',
+        recommendation: 'Соберите native target и подтвердите запуск на устройстве API 19.',
       });
+
+      if (!profile.address || !profile.address.trim()) {
+        checks.push({
+          id: 'wg-address',
+          title: 'Отсутствует Interface.Address',
+          severity: 'error',
+          detail: 'WireGuard требует хотя бы один адрес интерфейса с маской, например 10.66.66.2/32.',
+        });
+      }
 
       if (!profile.privateKey || !isValidWgKey(profile.privateKey)) {
         checks.push({
@@ -487,9 +500,10 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
     case 'l2tp_ipsec': {
       checks.push({
         id: 'l2tp-native',
-        title: 'Системный стек Android 4.4.4',
-        severity: 'ok',
-        detail: 'L2TP/IPsec PSK нативно поддерживается прошивкой KitKat без сторонних бинарников.',
+        title: 'Требуется ручная настройка системного VPN',
+        severity: 'warning',
+        detail: 'Android 4.4.4 поддерживает L2TP/IPsec, но стороннее приложение не может создать профиль и подключиться через системный стек программно.',
+        recommendation: 'Сгенерированное приложение покажет сервер и учётные данные; профиль нужно добавить и подключить в настройках Android вручную.',
       });
       checks.push({
         id: 'l2tp-legacy',
@@ -510,7 +524,7 @@ export function parseVpnInput(rawInput: string, customName?: string): ParseResul
   if (!input) {
     return {
       profile: null,
-      error: 'Вставьте строку URI (ss://, vless://, trojan://, vmess://, socks5://) или содержимое файла .ovpn / .conf.',
+      error: 'Вставьте URI (ss://, vless://, trojan://, vmess://, socks5://, l2tp://) или содержимое .ovpn, WireGuard .conf либо L2TP/IPsec PSK профиля.',
       checks: [],
     };
   }
@@ -528,6 +542,8 @@ export function parseVpnInput(rawInput: string, customName?: string): ParseResul
       profile = parseVmessUri(input, customName);
     } else if (input.startsWith('socks5://') || input.startsWith('socks://')) {
       profile = parseSocks5Uri(input, customName);
+    } else if (input.toLowerCase().startsWith('l2tp://') || /l2tp\s*\/\s*ipsec\s+psk/i.test(input)) {
+      profile = parseL2tpInput(input, customName);
     } else if (/^\[Interface\]/im.test(input) && /^\[Peer\]/im.test(input)) {
       profile = parseWireGuardConf(input, customName);
     } else if (/^\s*(remote\s+|client\s*$|dev\s+tun)/im.test(input)) {
@@ -535,7 +551,7 @@ export function parseVpnInput(rawInput: string, customName?: string): ParseResul
     } else {
       return {
         profile: null,
-        error: 'Формат не распознан. Поддерживаются: .ovpn, WireGuard .conf, ss://, vless://, trojan://, vmess://, socks5://.',
+        error: 'Формат не распознан. Поддерживаются: .ovpn, WireGuard .conf, ss://, vless://, trojan://, vmess://, socks5:// и L2TP/IPsec PSK.',
         checks: [],
       };
     }
@@ -712,6 +728,53 @@ function parseVmessUri(uri: string, customName?: string): VpnProfile {
     sni: data.sni ? String(data.sni) : data.host ? String(data.host) : undefined,
     wsPath: data.path ? String(data.path) : undefined,
     rawConfig: uri,
+    sourceKind: 'imported',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function parseL2tpInput(input: string, customName?: string): VpnProfile {
+  let server = '';
+  let ipsecPsk = '';
+  let username = '';
+  let password = '';
+  let tag = '';
+
+  if (input.toLowerCase().startsWith('l2tp://')) {
+    const parsed = new URL(input);
+    server = parsed.hostname;
+    ipsecPsk = parsed.searchParams.get('psk') || parsed.searchParams.get('ipsec_psk') || '';
+    username = parsed.searchParams.get('username') || parsed.searchParams.get('user') || decodeURIComponent(parsed.username);
+    password = parsed.searchParams.get('password') || decodeURIComponent(parsed.password);
+    tag = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : '';
+  } else {
+    for (const rawLine of input.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const delimiter = line.search(/[:=]/);
+      if (delimiter <= 0) continue;
+      const key = line.slice(0, delimiter).toLowerCase().replace(/[\s_-]/g, '');
+      const value = line.slice(delimiter + 1).trim();
+      if (key === 'server' || key === 'remote' || key === 'host') server = value;
+      else if (key === 'psk' || key === 'ipsecpsk' || key === 'sharedsecret') ipsecPsk = value;
+      else if (key === 'username' || key === 'user') username = value;
+      else if (key === 'password' || key === 'pass') password = value;
+    }
+  }
+
+  if (!server) throw new Error('В L2TP/IPsec-профиле не указан сервер.');
+  if (!ipsecPsk) throw new Error('В L2TP/IPsec-профиле не указан общий ключ (PSK).');
+
+  return {
+    id: createProfileId(),
+    name: customName?.trim() || tag || `L2TP ${server}`,
+    protocol: 'l2tp_ipsec',
+    server,
+    port: 1701,
+    transport: 'ipsec',
+    username: username || undefined,
+    password: password || undefined,
+    ipsecPsk,
+    rawConfig: input,
     sourceKind: 'imported',
     createdAt: new Date().toISOString(),
   };
@@ -1016,7 +1079,7 @@ PersistentKeepalive = 25
     filename: `${base}.l2tp.txt`,
     extension: 'txt',
     language: 'text',
-    content: `Тип: L2TP/IPsec PSK\nСервер: ${profile.server}\nIPsec PSK: ${profile.ipsecPsk || ''}\nЛогин: ${profile.username || ''}\nПароль: ${profile.password || ''}\n`,
+    content: `L2TP/IPsec PSK\nserver=${profile.server}\npsk=${profile.ipsecPsk || ''}\nusername=${profile.username || ''}\npassword=${profile.password || ''}\n`,
   };
 }
 

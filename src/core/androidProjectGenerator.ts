@@ -17,13 +17,11 @@ export const DEFAULT_BUILD_CONFIG: AndroidBuildConfig = {
   bundleMozillaCa: true,
   enableBootAutoStart: false,
   enableReconnectBackoff: true,
-  enableKillSwitchRoutes: true,
   includeProtocols: {
-    openvpn: true,
+    openvpn: false,
     tun2socks: true,
     wireguard: true,
     xray: true,
-    l2tp: true,
   },
 };
 
@@ -54,6 +52,14 @@ function escapeJavaString(str: string): string {
   return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
 }
 
+function escapeGroovyString(str: string): string {
+  return str
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .replace(/\r?\n/g, '\\n');
+}
+
 function getAbiFiltersGroovy(abi: AndroidBuildConfig['targetAbi']): string {
   if (abi === 'both') return "'armeabi-v7a', 'x86'";
   return `'${abi}'`;
@@ -66,6 +72,10 @@ export function generateAndroidProject(
   const pkg = validatePackageName(config.packageName) ? 'com.kitkatvpn.client' : config.packageName.trim();
   const pkgPath = pkg.replace(/\./g, '/');
   const javaRoot = `app/src/main/java/${pkgPath}`;
+  // The generated app is specifically for KitKat. Do not let stale browser storage
+  // silently raise minSdk above API 19 or set a target that cannot run on KitKat.
+  const minSdkVersion = 19;
+  const targetSdkVersion = config.targetSdkVersion === 28 ? 28 : 19;
   const files: GeneratedFile[] = [];
 
   // 1. Gradle & project config
@@ -74,7 +84,7 @@ export function generateAndroidProject(
     category: 'config',
     language: 'groovy',
     description: 'Корневые настройки модулей Gradle.',
-    content: `rootProject.name = "${escapeJavaString(config.appName.replace(/\s+/g, ''))}"
+    content: `rootProject.name = "${escapeGroovyString(config.appName.replace(/\s+/g, '') || 'KitKatVPN')}"
 include ':app'
 `,
   });
@@ -144,8 +154,8 @@ android {
 
     defaultConfig {
         applicationId "${pkg}"
-        minSdkVersion ${config.minSdkVersion}
-        targetSdkVersion ${config.targetSdkVersion}
+        minSdkVersion ${minSdkVersion}
+        targetSdkVersion ${targetSdkVersion}
         versionCode ${config.versionCode}
         versionName "${escapeJavaString(config.versionName)}"
         multiDexEnabled true
@@ -160,7 +170,11 @@ android {
         buildConfigField "boolean", "ENABLE_TLS12_PATCH", "${config.enableTls12Patch}"
         buildConfigField "boolean", "BUNDLE_MOZILLA_CA", "${config.bundleMozillaCa}"
         buildConfigField "boolean", "ENABLE_RECONNECT_BACKOFF", "${config.enableReconnectBackoff}"
-        buildConfigField "boolean", "ENABLE_KILL_SWITCH_ROUTES", "${config.enableKillSwitchRoutes}"
+        buildConfigField "boolean", "ENABLE_BOOT_AUTO_START", "${config.enableBootAutoStart}"
+        buildConfigField "boolean", "INCLUDE_OPENVPN", "${config.includeProtocols.openvpn}"
+        buildConfigField "boolean", "INCLUDE_TUN2SOCKS", "${config.includeProtocols.tun2socks}"
+        buildConfigField "boolean", "INCLUDE_WIREGUARD", "${config.includeProtocols.wireguard}"
+        buildConfigField "boolean", "INCLUDE_XRAY", "${config.includeProtocols.xray}"
     }
 
     // Java 1.7 гарантирует запуск на Dalvik (Android 4.4.4) без ошибок NoSuchMethodError
@@ -212,7 +226,8 @@ dependencies {
     description: 'Правила ProGuard для сохранения классов VpnService, моделей профилей и JNI.',
     content: `-keep class ${pkg}.UniversalVpnService { *; }
 -keep class ${pkg}.config.VpnProfile { *; }
--keep class ${pkg}.net.TunBridge { *; }
+-keep class hev.htproxy.TProxyService { *; }
+-keep class ${pkg}.net.WireGuardNative { *; }
 -keep class ${pkg}.receiver.BootReceiver { *; }
 -keepattributes *Annotation*
 `,
@@ -230,9 +245,7 @@ dependencies {
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />${
+    <uses-permission android:name="android.permission.WAKE_LOCK" />${
       config.enableBootAutoStart
         ? '\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />'
         : ''
@@ -248,6 +261,7 @@ dependencies {
 
         <activity
             android:name=".MainActivity"
+            android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop">
             <intent-filter>
@@ -264,6 +278,7 @@ dependencies {
                 <data android:scheme="trojan" />
                 <data android:scheme="vmess" />
                 <data android:scheme="socks5" />
+                <data android:scheme="l2tp" />
             </intent-filter>
         </activity>
 
@@ -279,7 +294,7 @@ dependencies {
 
         <service
             android:name=".UniversalVpnService"
-            android:exported="false"
+            android:exported="true"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
@@ -291,7 +306,7 @@ dependencies {
         <receiver
             android:name=".receiver.BootReceiver"
             android:enabled="true"
-            android:exported="false">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
@@ -441,30 +456,35 @@ import android.util.Base64;
 import java.math.BigInteger;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
+import java.security.SecureRandom;
 import java.util.Calendar;
 
 import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import javax.security.auth.x500.X500Principal;
 
 /**
- * На Android 4.4.4 (API 19) класс KeyGenParameterSpec отсутствует (он добавлен в API 23).
- * Используем KeyPairGeneratorSpec (RSA/ECB/PKCS1Padding) для защиты секретов в хранилище.
+ * Hybrid encryption compatible with Android 4.4.4: RSA in AndroidKeyStore wraps a
+ * random AES key, so arbitrarily long OpenVPN/WireGuard configs are never RSA-encrypted directly.
+ * Legacy RSA-only values written by older generated apps are still readable.
  */
 public class SecretCipher {
     private static final String KEY_ALIAS = "kitkat_vpn_profiles_key";
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
-    private static final String TRANSFORMATION = "RSA/ECB/PKCS1Padding";
+    private static final String RSA_TRANSFORMATION = "RSA/ECB/PKCS1Padding";
+    private static final String AES_TRANSFORMATION = "AES/CBC/PKCS5Padding";
+    private static final String PREFIX = "enc:v1:";
 
     public static void ensureKey(Context context) throws Exception {
         KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
         ks.load(null);
-        if (ks.containsAlias(KEY_ALIAS)) {
-            return;
-        }
-        Calendar start = Calendar.getInstance();
-        Calendar end = Calendar.getInstance();
-        end.add(Calendar.YEAR, 20);
+        if (ks.containsAlias(KEY_ALIAS)) return;
 
+        Calendar start = Calendar.getInstance();
+        start.set(1970, Calendar.JANUARY, 1, 0, 0, 0);
+        Calendar end = Calendar.getInstance();
+        end.set(2100, Calendar.DECEMBER, 31, 23, 59, 59);
         KeyPairGeneratorSpec spec = new KeyPairGeneratorSpec.Builder(context)
                 .setAlias(KEY_ALIAS)
                 .setSubject(new X500Principal("CN=KitKatVpnClient"))
@@ -479,38 +499,61 @@ public class SecretCipher {
     }
 
     public static String encrypt(Context context, String plain) {
-        if (plain == null || plain.length() == 0) {
-            return "";
-        }
+        if (plain == null || plain.length() == 0) return "";
         try {
             ensureKey(context);
             KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
             ks.load(null);
             KeyStore.PrivateKeyEntry entry = (KeyStore.PrivateKeyEntry) ks.getEntry(KEY_ALIAS, null);
-            Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-            cipher.init(Cipher.ENCRYPT_MODE, entry.getCertificate().getPublicKey());
-            byte[] encrypted = cipher.doFinal(plain.getBytes("UTF-8"));
-            return Base64.encodeToString(encrypted, Base64.NO_WRAP);
+
+            byte[] aesKey = new byte[32];
+            byte[] iv = new byte[16];
+            SecureRandom random = new SecureRandom();
+            random.nextBytes(aesKey);
+            random.nextBytes(iv);
+
+            Cipher aes = Cipher.getInstance(AES_TRANSFORMATION);
+            aes.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(aesKey, "AES"), new IvParameterSpec(iv));
+            byte[] ciphertext = aes.doFinal(plain.getBytes("UTF-8"));
+
+            Cipher rsa = Cipher.getInstance(RSA_TRANSFORMATION);
+            rsa.init(Cipher.ENCRYPT_MODE, entry.getCertificate().getPublicKey());
+            byte[] wrappedKey = rsa.doFinal(aesKey);
+            return PREFIX
+                    + Base64.encodeToString(wrappedKey, Base64.NO_WRAP) + ":"
+                    + Base64.encodeToString(iv, Base64.NO_WRAP) + ":"
+                    + Base64.encodeToString(ciphertext, Base64.NO_WRAP);
         } catch (Exception e) {
+            // Preserve availability on devices with a broken KeyStore; callers can still import the profile.
             return plain;
         }
     }
 
     public static String decrypt(Context context, String encoded) {
-        if (encoded == null || encoded.length() == 0) {
-            return "";
-        }
+        if (encoded == null || encoded.length() == 0) return "";
         try {
             KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
             ks.load(null);
-            if (!ks.containsAlias(KEY_ALIAS)) {
-                return encoded;
-            }
+            if (!ks.containsAlias(KEY_ALIAS)) return encoded;
             KeyStore.PrivateKeyEntry entry = (KeyStore.PrivateKeyEntry) ks.getEntry(KEY_ALIAS, null);
-            Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-            cipher.init(Cipher.DECRYPT_MODE, entry.getPrivateKey());
-            byte[] decrypted = cipher.doFinal(Base64.decode(encoded, Base64.NO_WRAP));
-            return new String(decrypted, "UTF-8");
+
+            if (encoded.startsWith(PREFIX)) {
+                String[] parts = encoded.substring(PREFIX.length()).split(":", 3);
+                if (parts.length != 3) return encoded;
+                Cipher rsa = Cipher.getInstance(RSA_TRANSFORMATION);
+                rsa.init(Cipher.DECRYPT_MODE, entry.getPrivateKey());
+                byte[] aesKey = rsa.doFinal(Base64.decode(parts[0], Base64.NO_WRAP));
+                byte[] iv = Base64.decode(parts[1], Base64.NO_WRAP);
+                byte[] ciphertext = Base64.decode(parts[2], Base64.NO_WRAP);
+                Cipher aes = Cipher.getInstance(AES_TRANSFORMATION);
+                aes.init(Cipher.DECRYPT_MODE, new SecretKeySpec(aesKey, "AES"), new IvParameterSpec(iv));
+                return new String(aes.doFinal(ciphertext), "UTF-8");
+            }
+
+            // Backward compatibility with the old RSA-only password format.
+            Cipher legacy = Cipher.getInstance(RSA_TRANSFORMATION);
+            legacy.init(Cipher.DECRYPT_MODE, entry.getPrivateKey());
+            return new String(legacy.doFinal(Base64.decode(encoded, Base64.NO_WRAP)), "UTF-8");
         } catch (Exception e) {
             return encoded;
         }
@@ -529,6 +572,8 @@ public class SecretCipher {
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+
+import ${pkg}.BuildConfig;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -568,9 +613,6 @@ public class ProfileRepository {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject obj = arr.getJSONObject(i);
                 VpnProfile p = VpnProfile.fromJson(obj);
-                if (p.password != null && p.password.length() > 0) {
-                    p.password = SecretCipher.encrypt(context, p.password);
-                }
                 list.add(p);
             }
             saveAll(list);
@@ -591,14 +633,20 @@ public class ProfileRepository {
             JSONArray arr = new JSONArray(raw);
             for (int i = 0; i < arr.length(); i++) {
                 VpnProfile p = VpnProfile.fromJson(arr.getJSONObject(i));
-                if (p.password != null && p.password.length() > 0) {
-                    p.password = SecretCipher.decrypt(context, p.password);
-                }
+                decryptSecrets(p);
                 result.add(p);
             }
         } catch (Exception ignored) {
         }
         return result;
+    }
+
+    private void decryptSecrets(VpnProfile profile) {
+        profile.password = SecretCipher.decrypt(context, profile.password);
+        profile.privateKey = SecretCipher.decrypt(context, profile.privateKey);
+        profile.presharedKey = SecretCipher.decrypt(context, profile.presharedKey);
+        profile.ipsecPsk = SecretCipher.decrypt(context, profile.ipsecPsk);
+        profile.rawConfig = SecretCipher.decrypt(context, profile.rawConfig);
     }
 
     public VpnProfile getById(String id) {
@@ -642,9 +690,11 @@ public class ProfileRepository {
         for (VpnProfile p : profiles) {
             try {
                 JSONObject json = p.toJson();
-                if (p.password != null && p.password.length() > 0) {
-                    json.put("password", SecretCipher.encrypt(context, p.password));
-                }
+                json.put("password", SecretCipher.encrypt(context, p.password));
+                json.put("privateKey", SecretCipher.encrypt(context, p.privateKey));
+                json.put("presharedKey", SecretCipher.encrypt(context, p.presharedKey));
+                json.put("ipsecPsk", SecretCipher.encrypt(context, p.ipsecPsk));
+                json.put("rawConfig", SecretCipher.encrypt(context, p.rawConfig));
                 arr.put(json);
             } catch (Exception ignored) {
             }
@@ -661,7 +711,7 @@ public class ProfileRepository {
     }
 
     public boolean isAutoConnectOnBoot() {
-        return prefs.getBoolean(KEY_AUTO_CONNECT, false);
+        return prefs.getBoolean(KEY_AUTO_CONNECT, BuildConfig.ENABLE_BOOT_AUTO_START);
     }
 
     public void setAutoConnectOnBoot(boolean enabled) {
@@ -697,6 +747,10 @@ import org.json.JSONObject;
 
 public class ConfigParser {
 
+    private static String newId() {
+        return "p_" + System.currentTimeMillis() + "_" + Integer.toHexString((int) (Math.random() * Integer.MAX_VALUE));
+    }
+
     public static VpnProfile parse(String rawInput, String customName) throws Exception {
         if (rawInput == null || rawInput.trim().length() == 0) {
             throw new IllegalArgumentException("Пустая конфигурация VPN.");
@@ -717,13 +771,16 @@ public class ConfigParser {
         if (input.startsWith("socks5://") || input.startsWith("socks://")) {
             return parseSocks5(input, customName);
         }
+        if (input.startsWith("l2tp://") || input.toLowerCase().contains("l2tp/ipsec psk")) {
+            return parseL2tp(input, customName);
+        }
         if (input.contains("[Interface]") && input.contains("[Peer]")) {
             return parseWireGuard(input, customName);
         }
         if (input.contains("remote ") || input.contains("dev tun")) {
             return parseOpenVpn(input, customName);
         }
-        throw new IllegalArgumentException("Формат не распознан. Поддерживаются .ovpn, .conf, ss://, vless://, trojan://, vmess://, socks5://");
+        throw new IllegalArgumentException("Формат не распознан. Поддерживаются .ovpn, WireGuard .conf, ss://, vless://, trojan://, vmess://, socks5:// и L2TP/IPsec PSK.");
     }
 
     private static VpnProfile parseShadowsocks(String uri, String customName) throws Exception {
@@ -759,7 +816,7 @@ public class ConfigParser {
         String[] hp = splitHostPort(hostPart);
 
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_SHADOWSOCKS;
         p.cipher = userPart.substring(0, colon);
         p.password = userPart.substring(colon + 1);
@@ -774,7 +831,7 @@ public class ConfigParser {
     private static VpnProfile parseSocks5(String uri, String customName) {
         Uri parsed = Uri.parse(uri.replaceFirst("^socks://", "socks5://"));
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_SOCKS5;
         p.server = parsed.getHost();
         p.port = parsed.getPort() > 0 ? parsed.getPort() : 1080;
@@ -793,7 +850,7 @@ public class ConfigParser {
     private static VpnProfile parseVless(String uri, String customName) {
         Uri parsed = Uri.parse(uri);
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_VLESS;
         p.server = parsed.getHost();
         p.port = parsed.getPort() > 0 ? parsed.getPort() : 443;
@@ -816,7 +873,7 @@ public class ConfigParser {
     private static VpnProfile parseTrojan(String uri, String customName) {
         Uri parsed = Uri.parse(uri);
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_TROJAN;
         p.server = parsed.getHost();
         p.port = parsed.getPort() > 0 ? parsed.getPort() : 443;
@@ -836,7 +893,7 @@ public class ConfigParser {
         String jsonStr = decodeB64(uri.substring(8).trim());
         JSONObject obj = new JSONObject(jsonStr);
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_VMESS;
         p.server = obj.optString("add");
         p.port = obj.optInt("port", 443);
@@ -851,9 +908,50 @@ public class ConfigParser {
         return p;
     }
 
+    private static VpnProfile parseL2tp(String input, String customName) {
+        VpnProfile p = new VpnProfile();
+        p.id = newId();
+        p.protocol = VpnProfile.PROTO_L2TP;
+        p.transport = "ipsec";
+        p.port = 1701;
+        String tag = null;
+
+        if (input.startsWith("l2tp://")) {
+            Uri uri = Uri.parse(input);
+            p.server = uri.getHost();
+            p.ipsecPsk = uri.getQueryParameter("psk");
+            if (p.ipsecPsk == null) p.ipsecPsk = uri.getQueryParameter("ipsec_psk");
+            p.username = uri.getQueryParameter("username");
+            if (p.username == null) p.username = uri.getQueryParameter("user");
+            p.password = uri.getQueryParameter("password");
+            tag = uri.getFragment();
+        } else {
+            for (String raw : input.split("\\r?\\n")) {
+                String line = raw.trim();
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String key = line.substring(0, eq).trim().toLowerCase();
+                String value = line.substring(eq + 1).trim();
+                if ("server".equals(key) || "remote".equals(key)) p.server = value;
+                else if ("psk".equals(key) || "ipsecpsk".equals(key)) p.ipsecPsk = value;
+                else if ("user".equals(key) || "username".equals(key)) p.username = value;
+                else if ("password".equals(key) || "pass".equals(key)) p.password = value;
+            }
+        }
+        if (p.server == null || p.server.length() == 0) {
+            throw new IllegalArgumentException("В L2TP-профиле не указан server.");
+        }
+        if (p.ipsecPsk == null || p.ipsecPsk.length() == 0) {
+            throw new IllegalArgumentException("В L2TP-профиле не указан IPsec PSK.");
+        }
+        p.name = pickName(customName, tag, "L2TP " + p.server);
+        p.rawConfig = input;
+        return p;
+    }
+
     private static VpnProfile parseWireGuard(String conf, String customName) {
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_WIREGUARD;
         p.transport = "udp";
         String section = "";
@@ -891,7 +989,7 @@ public class ConfigParser {
 
     private static VpnProfile parseOpenVpn(String conf, String customName) {
         VpnProfile p = new VpnProfile();
-        p.id = "p_" + System.currentTimeMillis();
+        p.id = newId();
         p.protocol = VpnProfile.PROTO_OPENVPN;
         p.transport = "udp";
         p.port = 1194;
@@ -1011,10 +1109,6 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 
 public class NativeBinaryManager {
-    public static final String BIN_OPENVPN = "libovpn.so";
-    public static final String BIN_SSLOCAL = "libsslocal.so";
-    public static final String BIN_TUN2SOCKS = "libtun2socks.so";
-    public static final String BIN_WIREGUARD = "libwg.so";
     public static final String BIN_XRAY = "libxray.so";
 
     private final Context context;
@@ -1064,6 +1158,85 @@ public class NativeBinaryManager {
             try { if (out != null) out.close(); } catch (Exception ignored) {}
         }
     }
+}
+`,
+  });
+
+  files.push({
+    path: 'app/src/main/java/hev/htproxy/TProxyService.java',
+    category: 'java',
+    language: 'java',
+    description: 'Совпадающий с upstream HEV JNI-класс hev.htproxy.TProxyService; нативная библиотека регистрирует методы именно для этого полного имени.',
+    content: `/* Copyright (c) 2022 hev. SPDX-License-Identifier: MIT */
+package hev.htproxy;
+
+/**
+ * JNI API expected by hev-socks5-tunnel/src/hev-jni.c.
+ * Keep this package, class name, static modifier and method signatures in sync with that library.
+ */
+public final class TProxyService {
+    private static final boolean LOADED;
+
+    static {
+        boolean loaded;
+        try {
+            System.loadLibrary("hev-socks5-tunnel");
+            loaded = true;
+        } catch (UnsatisfiedLinkError error) {
+            loaded = false;
+        }
+        LOADED = loaded;
+    }
+
+    private TProxyService() {
+    }
+
+    public static boolean isLoaded() {
+        return LOADED;
+    }
+
+    public static native boolean TProxyStartService(String configPath, int tunFd);
+    public static native boolean TProxyStopService();
+    public static native boolean TProxyIsRunning();
+    public static native long[] TProxyGetStats();
+}
+` ,
+  });
+
+  files.push({
+    path: `${javaRoot}/net/WireGuardNative.java`,
+    category: 'java',
+    language: 'java',
+    description: 'JNI API для upstream wireguard-android Go backend: Android TUN fd передаётся напрямую в wireguard-go, без ProcessBuilder и файлового UAPI-сокета.',
+    content: `package ${pkg}.net;
+
+/** JNI bindings generated by scripts/build-native.sh for the matching Go Android API. */
+public final class WireGuardNative {
+    private static final boolean LOADED;
+
+    static {
+        boolean loaded;
+        try {
+            System.loadLibrary("wg-go");
+            loaded = true;
+        } catch (UnsatisfiedLinkError error) {
+            loaded = false;
+        }
+        LOADED = loaded;
+    }
+
+    private WireGuardNative() {
+    }
+
+    public static boolean isLoaded() {
+        return LOADED;
+    }
+
+    public static native int wgTurnOn(String interfaceName, int tunFd, String settings);
+    public static native void wgTurnOff(int handle);
+    public static native int wgGetSocketV4(int handle);
+    public static native int wgGetSocketV6(int handle);
+    public static native String wgVersion();
 }
 `,
   });
@@ -1158,101 +1331,6 @@ public class SslCompatHelper {
   });
 
   files.push({
-    path: `${javaRoot}/net/TunBridge.java`,
-    category: 'java',
-    language: 'java',
-    description: 'Защита исходящих сокетов (VpnService.protect) через локальный UNIX-сокет, чтобы трафик не зацикливался в tun0.',
-    content: `package ${pkg}.net;
-
-import android.net.LocalServerSocket;
-import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
-import android.net.VpnService;
-
-import java.io.FileDescriptor;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.lang.reflect.Method;
-
-/**
- * Слушает UNIX-сокет protect_path: нативный процесс (openvpn/tun2socks/xray/wireguard-go)
- * передаёт файловый дескриптор (SCM_RIGHTS) исходящего сокета, сервис вызывает VpnService.protect(fd).
- */
-public class TunBridge implements Runnable {
-    private final VpnService vpnService;
-    private final String socketPath;
-    private volatile boolean running;
-    private LocalServerSocket serverSocket;
-    private Thread thread;
-
-    public TunBridge(VpnService vpnService, String socketPath) {
-        this.vpnService = vpnService;
-        this.socketPath = socketPath;
-    }
-
-    public void start() {
-        running = true;
-        thread = new Thread(this, "kitkat-protect-bridge");
-        thread.start();
-    }
-
-    public void stop() {
-        running = false;
-        if (serverSocket != null) {
-            try { serverSocket.close(); } catch (IOException ignored) {}
-        }
-        if (thread != null) {
-            thread.interrupt();
-        }
-    }
-
-    @Override
-    public void run() {
-        try {
-            LocalSocket bindSocket = new LocalSocket();
-            bindSocket.bind(new LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM));
-            serverSocket = new LocalServerSocket(bindSocket.getFileDescriptor());
-            LogStore.append(vpnService, "PROTECT", "UNIX-сокет защиты сокетов активен: " + socketPath);
-
-            while (running) {
-                LocalSocket client = serverSocket.accept();
-                try {
-                    handleClient(client);
-                } finally {
-                    try { client.close(); } catch (IOException ignored) {}
-                }
-            }
-        } catch (IOException e) {
-            if (running) {
-                LogStore.append(vpnService, "PROTECT", "Ошибка сокета: " + e.getMessage());
-            }
-        }
-    }
-
-    private void handleClient(LocalSocket client) throws IOException {
-        InputStream in = client.getInputStream();
-        OutputStream out = client.getOutputStream();
-        in.read();
-        FileDescriptor[] fds = client.getAncillaryFileDescriptors();
-        boolean ok = false;
-        if (fds != null && fds.length > 0) {
-            try {
-                Method getInt = FileDescriptor.class.getDeclaredMethod("getInt$");
-                int fdInt = (Integer) getInt.invoke(fds[0]);
-                ok = vpnService.protect(fdInt);
-            } catch (Exception e) {
-                LogStore.append(vpnService, "PROTECT", "Не удалось вызвать protect(fd): " + e.getMessage());
-            }
-        }
-        out.write(ok ? 0 : 1);
-        out.flush();
-    }
-}
-`,
-  });
-
-  files.push({
     path: `${javaRoot}/TunnelEngine.java`,
     category: 'java',
     language: 'java',
@@ -1260,19 +1338,28 @@ public class TunBridge implements Runnable {
     content: `package ${pkg};
 
 import android.content.Context;
+import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
+import android.util.Base64;
 
 import ${pkg}.config.VpnProfile;
+import hev.htproxy.TProxyService;
 import ${pkg}.net.LogStore;
 import ${pkg}.net.NativeBinaryManager;
+import ${pkg}.net.WireGuardNative;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -1281,147 +1368,269 @@ public class TunnelEngine {
     public static final int LOCAL_SOCKS_PORT = 10808;
 
     private final Context context;
+    private final VpnService vpnService;
     private final NativeBinaryManager binManager;
     private final List<Process> processes = new ArrayList<Process>();
+    private boolean hevRunning;
+    private int wireGuardHandle = -1;
 
-    public TunnelEngine(Context context) {
-        this.context = context.getApplicationContext();
+    public TunnelEngine(VpnService vpnService) {
+        this.vpnService = vpnService;
+        this.context = vpnService.getApplicationContext();
         this.binManager = new NativeBinaryManager(this.context);
     }
 
     public synchronized boolean start(
             VpnProfile profile,
             ParcelFileDescriptor tunFd,
-            String protectSocketPath,
             String tunIp,
-            String dnsPrimary
+            String dnsPrimary,
+            String remoteAddress
     ) throws Exception {
         stop();
 
         if (VpnProfile.PROTO_OPENVPN.equals(profile.protocol)) {
-            return startOpenVpn(profile, protectSocketPath);
-        }
-        if (VpnProfile.PROTO_SHADOWSOCKS.equals(profile.protocol)) {
-            if (!startShadowsocksLocal(profile)) return false;
-            return startTun2Socks(tunFd, "127.0.0.1:" + LOCAL_SOCKS_PORT, tunIp, dnsPrimary, protectSocketPath);
-        }
-        if (VpnProfile.PROTO_SOCKS5.equals(profile.protocol)) {
-            String socksAddr = profile.server + ":" + profile.port;
-            return startTun2Socks(tunFd, socksAddr, tunIp, dnsPrimary, protectSocketPath);
+            return startOpenVpn(profile, remoteAddress);
         }
         if (VpnProfile.PROTO_WIREGUARD.equals(profile.protocol)) {
-            return startWireGuardUserspace(profile, tunFd);
+            return startWireGuardUserspace(profile, tunFd, remoteAddress);
         }
-        if (VpnProfile.PROTO_VLESS.equals(profile.protocol)
+        if (VpnProfile.PROTO_SOCKS5.equals(profile.protocol)) {
+            return startTun2Socks(tunFd, profile, remoteAddress, profile.port, true, tunIp, dnsPrimary);
+        }
+        if (VpnProfile.PROTO_SHADOWSOCKS.equals(profile.protocol)
+                || VpnProfile.PROTO_VLESS.equals(profile.protocol)
                 || VpnProfile.PROTO_TROJAN.equals(profile.protocol)
                 || VpnProfile.PROTO_VMESS.equals(profile.protocol)) {
-            if (!startXrayCore(profile)) return false;
-            return startTun2Socks(tunFd, "127.0.0.1:" + LOCAL_SOCKS_PORT, tunIp, dnsPrimary, protectSocketPath);
+            if (!startXrayCore(profile, remoteAddress)) return false;
+            if (!waitForLocalSocks()) {
+                LogStore.append(context, "XRAY", "Локальный SOCKS-inbound не открыл порт " + LOCAL_SOCKS_PORT + ".");
+                return false;
+            }
+            return startTun2Socks(tunFd, profile, "127.0.0.1", LOCAL_SOCKS_PORT, false, tunIp, dnsPrimary);
         }
         throw new IllegalArgumentException("Протокол не поддерживается встроенным движком: " + profile.protocol);
     }
 
-    private boolean startOpenVpn(VpnProfile profile, String protectSocketPath) throws Exception {
-        File bin = binManager.getBinary(NativeBinaryManager.BIN_OPENVPN);
-        if (!bin.exists()) {
-            LogStore.append(context, "OPENVPN", "Не найден " + bin.getAbsolutePath() + ". Соберите бинарники скриптом scripts/build-native.sh.");
+    private boolean startOpenVpn(VpnProfile profile, String remoteAddress) {
+        if (!BuildConfig.INCLUDE_OPENVPN) {
+            LogStore.append(context, "OPENVPN", "OpenVPN отключён в параметрах сборки.");
             return false;
         }
-        File conf = writeTempFile("active.ovpn", profile.rawConfig);
-        String mgmtPath = new File(context.getFilesDir(), "ovpn_mgmt.sock").getAbsolutePath();
-        String[] cmd = new String[]{
-                bin.getAbsolutePath(),
-                "--config", conf.getAbsolutePath(),
-                "--management", mgmtPath, "unix",
-                "--management-client",
-                "--management-query-passwords",
-                "--setenv", "PROTECT_SOCK", protectSocketPath,
-                "--verb", "3"
-        };
-        spawn(cmd, "OPENVPN", null);
-        return true;
+        LogStore.append(context, "OPENVPN", "Подключение недоступно: в проекте нет OpenVPN Android adapter, который передаёт VpnService TUN fd и защищает UDP/TCP сокеты. Обычный CLI-бинарник для этого недостаточен.");
+        return false;
     }
 
-    private boolean startShadowsocksLocal(VpnProfile profile) throws Exception {
-        File bin = binManager.getBinary(NativeBinaryManager.BIN_SSLOCAL);
-        if (!bin.exists()) {
-            LogStore.append(context, "SS", "Не найден " + bin.getAbsolutePath() + ". Соберите бинарники скриптом scripts/build-native.sh.");
+    private boolean startXrayCore(VpnProfile profile, String remoteAddress) throws Exception {
+        if (!BuildConfig.INCLUDE_XRAY) {
+            LogStore.append(context, "XRAY", "Xray отключён в параметрах сборки.");
             return false;
         }
-        JSONObject cfg = new JSONObject();
-        cfg.put("server", profile.server);
-        cfg.put("server_port", profile.port);
-        cfg.put("local_address", "127.0.0.1");
-        cfg.put("local_port", LOCAL_SOCKS_PORT);
-        cfg.put("password", profile.password == null ? "" : profile.password);
-        cfg.put("method", (profile.cipher == null || profile.cipher.length() == 0) ? "aes-256-gcm" : profile.cipher);
-        cfg.put("mode", "tcp_and_udp");
-        File conf = writeTempFile("active_ss.json", cfg.toString(2));
-        spawn(new String[]{bin.getAbsolutePath(), "-c", conf.getAbsolutePath()}, "SS", null);
-        return true;
-    }
-
-    private boolean startXrayCore(VpnProfile profile) throws Exception {
         File bin = binManager.getBinary(NativeBinaryManager.BIN_XRAY);
-        if (!bin.exists()) {
-            LogStore.append(context, "XRAY", "Не найден " + bin.getAbsolutePath() + ". Соберите libxray.so (GOARM=7) через scripts/build-native.sh.");
+        if (!bin.exists() || !bin.canExecute()) {
+            LogStore.append(context, "XRAY", "Не найден или не исполняемый " + bin.getAbsolutePath() + ". Сначала выполните scripts/build-native.sh.");
             return false;
         }
-        JSONObject cfg = buildXrayConfig(profile);
+        JSONObject cfg = buildXrayConfig(profile, remoteAddress);
         File conf = writeTempFile("active_xray.json", cfg.toString(2));
-        File caFile = binManager.ensureCaBundleExtracted();
+        File caFile = BuildConfig.BUNDLE_MOZILLA_CA ? binManager.ensureCaBundleExtracted() : null;
         spawn(new String[]{bin.getAbsolutePath(), "run", "-c", conf.getAbsolutePath()}, "XRAY", caFile);
         return true;
     }
 
-    private boolean startWireGuardUserspace(VpnProfile profile, ParcelFileDescriptor tunFd) throws Exception {
-        File bin = binManager.getBinary(NativeBinaryManager.BIN_WIREGUARD);
-        if (!bin.exists()) {
-            LogStore.append(context, "WG", "Не найден " + bin.getAbsolutePath() + ". Соберите wireguard-go через scripts/build-native.sh.");
+    private boolean waitForLocalSocks() throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            Socket socket = new Socket();
+            try {
+                socket.connect(new InetSocketAddress("127.0.0.1", LOCAL_SOCKS_PORT), 250);
+                return true;
+            } catch (Exception ignored) {
+                if (!processes.isEmpty()) {
+                    try {
+                        processes.get(processes.size() - 1).exitValue();
+                        return false;
+                    } catch (IllegalThreadStateException running) {
+                    }
+                }
+                Thread.sleep(100);
+            } finally {
+                try { socket.close(); } catch (Exception ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private boolean startWireGuardUserspace(VpnProfile profile, ParcelFileDescriptor tunFd, String remoteAddress) throws Exception {
+        if (!BuildConfig.INCLUDE_WIREGUARD) {
+            LogStore.append(context, "WG", "WireGuard отключён в параметрах сборки.");
             return false;
         }
-        File conf = writeTempFile("active_wg.conf", profile.rawConfig);
-        String[] cmd = new String[]{
-                bin.getAbsolutePath(),
-                "-f",
-                "tun0",
-                "--fd=" + tunFd.getFd(),
-                "--conf=" + conf.getAbsolutePath()
-        };
-        spawn(cmd, "WG", null);
+        if (profile.privateKey == null || profile.privateKey.length() == 0
+                || profile.publicKey == null || profile.publicKey.length() == 0) {
+            throw new IllegalArgumentException("В WireGuard-профиле отсутствует PrivateKey или Peer PublicKey.");
+        }
+        if (!WireGuardNative.isLoaded()) {
+            LogStore.append(context, "WG", "Не загружена libwg-go.so или не совпадает JNI-регистрация WireGuardNative.");
+            return false;
+        }
+
+        String uapiConfig = buildWireGuardUapiConfig(profile, remoteAddress);
+        int detachedTunFd = tunFd.detachFd();
+        int handle = WireGuardNative.wgTurnOn("wg0", detachedTunFd, uapiConfig);
+        if (handle < 0) {
+            LogStore.append(context, "WG", "wireguard-go отклонил конфигурацию или TUN fd (код " + handle + ").");
+            return false;
+        }
+        wireGuardHandle = handle;
+
+        int socketV4 = WireGuardNative.wgGetSocketV4(handle);
+        int socketV6 = WireGuardNative.wgGetSocketV6(handle);
+        boolean protectedSocket = false;
+        if (socketV4 >= 0) {
+            if (!vpnService.protect(socketV4)) {
+                stopWireGuard();
+                throw new IllegalStateException("VpnService.protect() не защитил WireGuard IPv4-сокет.");
+            }
+            protectedSocket = true;
+        }
+        if (socketV6 >= 0) {
+            if (!vpnService.protect(socketV6)) {
+                stopWireGuard();
+                throw new IllegalStateException("VpnService.protect() не защитил WireGuard IPv6-сокет.");
+            }
+            protectedSocket = true;
+        }
+        if (!protectedSocket) {
+            stopWireGuard();
+            throw new IllegalStateException("wireguard-go не вернул UDP-сокеты для VpnService.protect().");
+        }
+        LogStore.append(context, "WG", "wireguard-go активирован через JNI (endpoint " + formatEndpoint(remoteAddress, profile.port) + ").");
         return true;
+    }
+
+    private String buildWireGuardUapiConfig(VpnProfile profile, String remoteAddress) throws Exception {
+        StringBuilder config = new StringBuilder();
+        config.append("private_key=").append(keyToHex(profile.privateKey)).append("\\n");
+        config.append("listen_port=0\\n");
+        config.append("replace_peers=true\\n");
+        config.append("public_key=").append(keyToHex(profile.publicKey)).append("\\n");
+        if (profile.presharedKey != null && profile.presharedKey.length() > 0) {
+            config.append("preshared_key=").append(keyToHex(profile.presharedKey)).append("\\n");
+        }
+        config.append("endpoint=").append(formatEndpoint(remoteAddress, profile.port)).append("\\n");
+        config.append("replace_allowed_ips=true\\n");
+        String allowed = profile.allowedIps == null || profile.allowedIps.length() == 0 ? "0.0.0.0/0" : profile.allowedIps;
+        for (String cidr : allowed.split(",")) {
+            if (cidr.trim().length() > 0) config.append("allowed_ip=").append(cidr.trim()).append("\\n");
+        }
+        int keepalive = parseKeepalive(profile.rawConfig);
+        if (keepalive > 0) config.append("persistent_keepalive_interval=").append(keepalive).append("\\n");
+        config.append("\\n");
+        return config.toString();
+    }
+
+    private void stopWireGuard() {
+        if (wireGuardHandle >= 0) {
+            try {
+                WireGuardNative.wgTurnOff(wireGuardHandle);
+            } catch (Throwable error) {
+                LogStore.append(context, "WG", "Ошибка остановки wireguard-go: " + error.getMessage());
+            }
+            wireGuardHandle = -1;
+        }
+    }
+
+    private String keyToHex(String key) {
+        byte[] bytes = Base64.decode(key, Base64.DEFAULT);
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            out.append(String.format(java.util.Locale.US, "%02x", value & 0xff));
+        }
+        return out.toString();
+    }
+
+    private int parseKeepalive(String rawConfig) {
+        if (rawConfig == null) return 0;
+        for (String line : rawConfig.split("\\\\r?\\\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.toLowerCase().startsWith("persistentkeepalive")) {
+                int eq = trimmed.indexOf('=');
+                if (eq >= 0) {
+                    try { return Integer.parseInt(trimmed.substring(eq + 1).trim()); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return 0;
+    }
+
+    private String formatEndpoint(String host, int port) {
+        if (host != null && host.indexOf(':') >= 0 && !host.startsWith("[")) return "[" + host + "]:" + port;
+        return host + ":" + port;
     }
 
     private boolean startTun2Socks(
             ParcelFileDescriptor tunFd,
-            String socksAddr,
+            VpnProfile profile,
+            String socksHost,
+            int socksPort,
+            boolean useProfileCredentials,
             String tunIp,
-            String dnsPrimary,
-            String protectSocketPath
+            String dnsPrimary
     ) throws Exception {
-        File bin = binManager.getBinary(NativeBinaryManager.BIN_TUN2SOCKS);
-        if (!bin.exists()) {
-            LogStore.append(context, "TUN2SOCKS", "Не найден " + bin.getAbsolutePath() + ". Соберите badvpn-tun2socks через scripts/build-native.sh.");
+        if (!BuildConfig.INCLUDE_TUN2SOCKS) {
+            LogStore.append(context, "TUN2SOCKS", "HEV SOCKS5 tunnel отключён в параметрах сборки.");
             return false;
         }
-        String[] cmd = new String[]{
-                bin.getAbsolutePath(),
-                "--netif-ipaddr", tunIp,
-                "--netif-netmask", "255.255.255.0",
-                "--socks-server-addr", socksAddr,
-                "--tunfd", String.valueOf(tunFd.getFd()),
-                "--tunmtu", String.valueOf(BuildConfig.DEFAULT_MTU),
-                "--dnsgw", tunIp + ":53",
-                "--enable-udprelay",
-                "--sock-path", protectSocketPath,
-                "--loglevel", "notice"
-        };
-        LogStore.append(context, "TUN2SOCKS", "Запуск маршрутизации через " + socksAddr + " (DNS: " + dnsPrimary + ")");
-        spawn(cmd, "TUN2SOCKS", null);
+        if (useProfileCredentials && ((profile.username == null || profile.username.length() == 0)
+                != (profile.password == null || profile.password.length() == 0))) {
+            throw new IllegalArgumentException("Для SOCKS5 необходимо указать и логин, и пароль либо оставить оба поля пустыми.");
+        }
+
+        StringBuilder yaml = new StringBuilder();
+        yaml.append("tunnel:\\n")
+                .append("  name: tun0\\n")
+                .append("  mtu: ").append(BuildConfig.DEFAULT_MTU).append("\\n")
+                .append("  ipv4: ").append(tunIp).append("\\n")
+                .append("  ipv6: 'fd00::2'\\n")
+                .append("  icmp: 'off'\\n")
+                .append("socks5:\\n")
+                .append("  address: ").append(yamlQuote(socksHost)).append("\\n")
+                .append("  port: ").append(socksPort).append("\\n")
+                .append("  udp: 'udp'\\n");
+        if (useProfileCredentials && profile.username != null && profile.username.length() > 0) {
+            yaml.append("  username: ").append(yamlQuote(profile.username)).append("\\n")
+                    .append("  password: ").append(yamlQuote(profile.password)).append("\\n");
+        }
+        yaml.append("misc:\\n  log-level: 'warn'\\n");
+
+        File config = writeTempFile("active_hev.yml", yaml.toString());
+        stopHev();
+        if (!TProxyService.isLoaded()) {
+            LogStore.append(context, "HEV", "Не загружена libhev-socks5-tunnel.so или JNI-регистрация hev.htproxy.TProxyService.");
+            return false;
+        }
+        LogStore.append(context, "HEV", "Запуск через " + socksHost + ":" + socksPort + " (DNS " + dnsPrimary + ").");
+        if (!TProxyService.TProxyStartService(config.getAbsolutePath(), tunFd.getFd())) {
+            LogStore.append(context, "HEV", "Нативная библиотека не смогла запустить туннель.");
+            return false;
+        }
+        hevRunning = true;
+        Thread.sleep(300);
+        if (!TProxyService.TProxyIsRunning()) {
+            stopHev();
+            LogStore.append(context, "HEV", "Нативный туннель завершился сразу после запуска; проверьте конфиг и ABI.");
+            return false;
+        }
         return true;
     }
 
-    private JSONObject buildXrayConfig(VpnProfile profile) throws Exception {
+    private String yamlQuote(String value) {
+        String safe = value == null ? "" : value.replace(String.valueOf((char) 13), "").replace(String.valueOf((char) 10), " ");
+        return "'" + safe.replace("'", "''") + "'";
+    }
+
+    private JSONObject buildXrayConfig(VpnProfile profile, String remoteAddress) throws Exception {
         JSONObject inbound = new JSONObject();
         inbound.put("tag", "socks-in");
         inbound.put("port", LOCAL_SOCKS_PORT);
@@ -1432,55 +1641,102 @@ public class TunnelEngine {
         inSettings.put("udp", true);
         inbound.put("settings", inSettings);
 
-        JSONObject stream = new JSONObject();
-        stream.put("network", profile.transport == null ? "tcp" : profile.transport);
-        String security = profile.security == null ? (profile.tls ? "tls" : "none") : profile.security;
-        stream.put("security", security);
-        if ("tls".equals(security)) {
-            JSONObject tls = new JSONObject();
-            tls.put("serverName", (profile.sni != null && profile.sni.length() > 0) ? profile.sni : profile.server);
-            tls.put("allowInsecure", false);
-            stream.put("tlsSettings", tls);
-        } else if ("reality".equals(security)) {
-            JSONObject reality = new JSONObject();
-            reality.put("serverName", profile.sni == null ? profile.server : profile.sni);
-            reality.put("publicKey", profile.publicKey == null ? "" : profile.publicKey);
-            reality.put("shortId", profile.shortId == null ? "" : profile.shortId);
-            reality.put("fingerprint", "chrome");
-            stream.put("realitySettings", reality);
-        }
-        if ("ws".equals(profile.transport)) {
-            JSONObject ws = new JSONObject();
-            ws.put("path", (profile.wsPath != null && profile.wsPath.length() > 0) ? profile.wsPath : "/");
-            stream.put("wsSettings", ws);
-        }
-
         JSONObject outbound = new JSONObject();
-        outbound.put("protocol", profile.protocol);
-        outbound.put("streamSettings", stream);
         JSONObject settings = new JSONObject();
+        String serverName = profile.server == null ? remoteAddress : profile.server;
 
-        if (VpnProfile.PROTO_TROJAN.equals(profile.protocol)) {
+        if (VpnProfile.PROTO_SHADOWSOCKS.equals(profile.protocol)) {
             JSONObject server = new JSONObject();
-            server.put("address", profile.server);
+            server.put("address", remoteAddress);
             server.put("port", profile.port);
+            server.put("method", profile.cipher == null || profile.cipher.length() == 0 ? "aes-256-gcm" : profile.cipher);
             server.put("password", profile.password == null ? "" : profile.password);
             settings.put("servers", new JSONArray().put(server));
-        } else {
-            JSONObject user = new JSONObject();
-            user.put("id", profile.uuid == null ? "" : profile.uuid);
-            if (VpnProfile.PROTO_VLESS.equals(profile.protocol)) {
-                user.put("encryption", "none");
-                if (profile.flow != null && profile.flow.length() > 0) user.put("flow", profile.flow);
-            } else {
-                user.put("alterId", 0);
-                user.put("security", profile.security == null ? "auto" : profile.security);
+            outbound.put("protocol", "shadowsocks");
+        } else if (VpnProfile.PROTO_SOCKS5.equals(profile.protocol)) {
+            JSONObject server = new JSONObject();
+            server.put("address", remoteAddress);
+            server.put("port", profile.port);
+            if (profile.username != null && profile.username.length() > 0) {
+                JSONObject user = new JSONObject();
+                user.put("user", profile.username);
+                user.put("pass", profile.password == null ? "" : profile.password);
+                server.put("users", new JSONArray().put(user));
             }
-            JSONObject vnext = new JSONObject();
-            vnext.put("address", profile.server);
-            vnext.put("port", profile.port);
-            vnext.put("users", new JSONArray().put(user));
-            settings.put("vnext", new JSONArray().put(vnext));
+            settings.put("servers", new JSONArray().put(server));
+            outbound.put("protocol", "socks");
+        } else {
+            JSONObject stream = new JSONObject();
+            String network = profile.transport == null || profile.transport.length() == 0 ? "tcp" : profile.transport;
+            stream.put("network", network);
+
+            String security;
+            if (VpnProfile.PROTO_VMESS.equals(profile.protocol)) {
+                security = profile.tls ? "tls" : "none";
+            } else {
+                security = profile.security == null || profile.security.length() == 0
+                        ? (profile.tls ? "tls" : "none") : profile.security;
+            }
+            stream.put("security", security);
+            if ("tls".equals(security)) {
+                JSONObject tls = new JSONObject();
+                tls.put("serverName", profile.sni == null || profile.sni.length() == 0 ? serverName : profile.sni);
+                tls.put("allowInsecure", false);
+                stream.put("tlsSettings", tls);
+            } else if ("reality".equals(security)) {
+                JSONObject reality = new JSONObject();
+                reality.put("serverName", profile.sni == null || profile.sni.length() == 0 ? serverName : profile.sni);
+                reality.put("publicKey", profile.publicKey == null ? "" : profile.publicKey);
+                reality.put("shortId", profile.shortId == null ? "" : profile.shortId);
+                reality.put("fingerprint", "chrome");
+                stream.put("realitySettings", reality);
+            }
+
+            if ("ws".equals(network)) {
+                JSONObject ws = new JSONObject();
+                ws.put("path", profile.wsPath == null || profile.wsPath.length() == 0 ? "/" : profile.wsPath);
+                if (profile.sni != null && profile.sni.length() > 0) {
+                    JSONObject headers = new JSONObject();
+                    headers.put("Host", profile.sni);
+                    ws.put("headers", headers);
+                }
+                stream.put("wsSettings", ws);
+            } else if ("grpc".equals(network)) {
+                JSONObject grpc = new JSONObject();
+                grpc.put("serviceName", profile.wsPath == null ? "" : profile.wsPath.replaceFirst("^/", ""));
+                stream.put("grpcSettings", grpc);
+            } else if ("h2".equals(network)) {
+                JSONObject h2 = new JSONObject();
+                h2.put("path", profile.wsPath == null || profile.wsPath.length() == 0 ? "/" : profile.wsPath);
+                if (profile.sni != null && profile.sni.length() > 0) h2.put("host", new JSONArray().put(profile.sni));
+                stream.put("httpSettings", h2);
+            }
+
+            outbound.put("protocol", profile.protocol);
+            outbound.put("streamSettings", stream);
+
+            if (VpnProfile.PROTO_TROJAN.equals(profile.protocol)) {
+                JSONObject server = new JSONObject();
+                server.put("address", remoteAddress);
+                server.put("port", profile.port);
+                server.put("password", profile.password == null ? "" : profile.password);
+                settings.put("servers", new JSONArray().put(server));
+            } else {
+                JSONObject user = new JSONObject();
+                user.put("id", profile.uuid == null ? "" : profile.uuid);
+                if (VpnProfile.PROTO_VLESS.equals(profile.protocol)) {
+                    user.put("encryption", "none");
+                    if (profile.flow != null && profile.flow.length() > 0) user.put("flow", profile.flow);
+                } else {
+                    user.put("alterId", 0);
+                    user.put("security", profile.security == null || profile.security.length() == 0 ? "auto" : profile.security);
+                }
+                JSONObject vnext = new JSONObject();
+                vnext.put("address", remoteAddress);
+                vnext.put("port", profile.port);
+                vnext.put("users", new JSONArray().put(user));
+                settings.put("vnext", new JSONArray().put(vnext));
+            }
         }
         outbound.put("settings", settings);
 
@@ -1497,13 +1753,17 @@ public class TunnelEngine {
             Map<String, String> env = pb.environment();
             env.put("SSL_CERT_FILE", caBundle.getAbsolutePath());
         }
-        final Process proc = pb.start();
+        Process proc = pb.start();
         processes.add(proc);
+        startLogReader(proc, tag);
+    }
+
+    private void startLogReader(final Process proc, final String tag) {
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()));
+                    BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"));
                     String line;
                     while ((line = br.readLine()) != null) {
                         LogStore.append(context, tag, line);
@@ -1523,7 +1783,20 @@ public class TunnelEngine {
         return outFile;
     }
 
+    private void stopHev() {
+        if (hevRunning) {
+            try {
+                if (TProxyService.isLoaded()) TProxyService.TProxyStopService();
+            } catch (Throwable error) {
+                LogStore.append(context, "HEV", "Ошибка остановки нативного туннеля: " + error.getMessage());
+            }
+            hevRunning = false;
+        }
+    }
+
     public synchronized void stop() {
+        stopHev();
+        stopWireGuard();
         for (Process p : processes) {
             try { p.destroy(); } catch (Exception ignored) {}
         }
@@ -1553,11 +1826,15 @@ import ${pkg}.config.ProfileRepository;
 import ${pkg}.config.VpnProfile;
 import ${pkg}.net.LogStore;
 import ${pkg}.net.SslCompatHelper;
-import ${pkg}.net.TunBridge;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 public class UniversalVpnService extends VpnService {
     public static final String ACTION_CONNECT = "${pkg}.CONNECT";
@@ -1575,7 +1852,6 @@ public class UniversalVpnService extends VpnService {
     private static volatile String activeProfileName = "";
 
     private ParcelFileDescriptor tunInterface;
-    private TunBridge tunBridge;
     private TunnelEngine tunnelEngine;
     private PowerManager.WakeLock wakeLock;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -1637,14 +1913,35 @@ public class UniversalVpnService extends VpnService {
             return;
         }
         activeProfileName = profile.name;
+        if (profile.server == null || profile.server.trim().length() == 0) {
+            LogStore.append(this, "VPN", "В профиле не указан адрес сервера.");
+            updateState(STATE_ERROR, profile.name);
+            return;
+        }
+        if (profile.port < 1 || profile.port > 65535) {
+            LogStore.append(this, "VPN", "Порт сервера вне диапазона 1–65535: " + profile.port);
+            updateState(STATE_ERROR, profile.name);
+            return;
+        }
         LogStore.append(this, "VPN", "Подключение к " + profile.name + " (" + profile.protocol + " " + profile.server + ":" + profile.port + ")");
 
         try {
+            InetAddress[] resolvedEndpoints = InetAddress.getAllByName(profile.server);
+            if (resolvedEndpoints == null || resolvedEndpoints.length == 0) {
+                throw new IllegalArgumentException("Не удалось разрешить адрес VPN-сервера: " + profile.server);
+            }
+            List<InetAddress> endpointAddresses = new ArrayList<InetAddress>();
+            InetAddress selectedEndpoint = null;
+            for (InetAddress address : resolvedEndpoints) {
+                endpointAddresses.add(address);
+                if (selectedEndpoint == null || (address instanceof Inet4Address && !(selectedEndpoint instanceof Inet4Address))) {
+                    selectedEndpoint = address;
+                }
+            }
+            final String remoteAddress = selectedEndpoint.getHostAddress();
+            LogStore.append(this, "VPN", "Адрес сервера " + profile.server + " разрешён в " + remoteAddress + ".");
+
             acquireWakeLock();
-            String protectPath = new File(getFilesDir(), "protect_path").getAbsolutePath();
-            new File(protectPath).delete();
-            tunBridge = new TunBridge(this, protectPath);
-            tunBridge.start();
 
             Builder builder = new Builder();
             builder.setSession(profile.name);
@@ -1652,24 +1949,21 @@ public class UniversalVpnService extends VpnService {
             builder.setMtu(mtu);
 
             String tunAddress = "10.8.0.2";
-            builder.addAddress(tunAddress, 32);
+            addTunnelAddresses(builder, profile, tunAddress);
 
             String dnsPrimary = (profile.dns != null && profile.dns.trim().length() > 0)
                     ? profile.dns.split(",")[0].trim()
                     : BuildConfig.DEFAULT_DNS_PRIMARY;
-            builder.addDnsServer(dnsPrimary);
-            builder.addDnsServer(BuildConfig.DEFAULT_DNS_SECONDARY);
+            addDnsServers(builder, profile.dns);
 
-            // Маршрутизация всего IPv4 трафика; разделение на /1 исключает конфликт с default gateway
-            if (BuildConfig.ENABLE_KILL_SWITCH_ROUTES) {
-                builder.addRoute("0.0.0.0", 1);
-                builder.addRoute("128.0.0.0", 1);
+            // Keep the VPN endpoint on the physical network to avoid routing the tunnel into itself.
+            // Loopback is also excluded so the app's local Xray SOCKS listener remains reachable.
+            if (VpnProfile.PROTO_WIREGUARD.equals(profile.protocol)) {
+                addWireGuardRoutes(builder, profile, endpointAddresses);
             } else {
-                builder.addRoute("0.0.0.0", 0);
+                addIpv4RoutesExcludingEndpoint(builder, endpointAddresses);
+                addIpv6RoutesExcludingEndpoint(builder, endpointAddresses);
             }
-
-            // Проверяем разрешение DNS самого сервера до поднятия туннеля
-            InetAddress.getByName(profile.server);
 
             tunInterface = builder.establish();
             if (tunInterface == null) {
@@ -1678,7 +1972,7 @@ public class UniversalVpnService extends VpnService {
                 return;
             }
 
-            boolean started = tunnelEngine.start(profile, tunInterface, protectPath, "10.8.0.1", dnsPrimary);
+            boolean started = tunnelEngine.start(profile, tunInterface, "10.8.0.2", dnsPrimary, remoteAddress);
             if (!started) {
                 LogStore.append(this, "VPN", "Нативный движок не запустился (см. лог выше).");
                 stopTunnel();
@@ -1695,6 +1989,201 @@ public class UniversalVpnService extends VpnService {
             stopTunnel();
             updateState(STATE_ERROR, profile.name);
             scheduleReconnectIfAllowed();
+        }
+    }
+
+    private void addTunnelAddresses(Builder builder, VpnProfile profile, String fallbackIpv4) throws Exception {
+        if (!VpnProfile.PROTO_WIREGUARD.equals(profile.protocol)) {
+            builder.addAddress(fallbackIpv4, 32);
+            builder.addAddress("fd00::2", 128);
+            return;
+        }
+        if (profile.address == null || profile.address.trim().length() == 0) {
+            throw new IllegalArgumentException("В WireGuard-профиле отсутствует обязательное поле Interface.Address.");
+        }
+        for (String entry : profile.address.split(",")) {
+            String[] parts = entry.trim().split("/");
+            if (parts.length != 2) throw new IllegalArgumentException("Некорректный WireGuard Address: " + entry);
+            InetAddress address = InetAddress.getByName(parts[0].trim());
+            int prefix = Integer.parseInt(parts[1].trim());
+            int maxPrefix = address.getAddress().length * 8;
+            if (prefix < 0 || prefix > maxPrefix) throw new IllegalArgumentException("Некорректная маска WireGuard Address: " + entry);
+            builder.addAddress(parts[0].trim(), prefix);
+        }
+    }
+
+    private void addDnsServers(Builder builder, String profileDns) throws Exception {
+        List<String> candidates = new ArrayList<String>();
+        if (profileDns != null && profileDns.trim().length() > 0) {
+            String[] values = profileDns.split(",");
+            for (String value : values) if (value.trim().length() > 0) candidates.add(value.trim());
+        }
+        if (!candidates.contains(BuildConfig.DEFAULT_DNS_PRIMARY)) candidates.add(BuildConfig.DEFAULT_DNS_PRIMARY);
+        if (!candidates.contains(BuildConfig.DEFAULT_DNS_SECONDARY)) candidates.add(BuildConfig.DEFAULT_DNS_SECONDARY);
+
+        List<String> added = new ArrayList<String>();
+        for (String candidate : candidates) {
+            try {
+                InetAddress address = InetAddress.getByName(candidate);
+                String normalized = address.getHostAddress();
+                if (!added.contains(normalized)) {
+                    builder.addDnsServer(normalized);
+                    added.add(normalized);
+                }
+            } catch (Exception e) {
+                LogStore.append(this, "DNS", "Пропущен некорректный DNS-адрес " + candidate + ": " + e.getMessage());
+            }
+        }
+        if (added.isEmpty()) throw new IllegalArgumentException("Не удалось добавить ни одного DNS-сервера в VPN-интерфейс.");
+    }
+
+    private void addWireGuardRoutes(Builder builder, VpnProfile profile, List<InetAddress> endpoints) throws Exception {
+        String allowed = profile.allowedIps == null || profile.allowedIps.trim().length() == 0
+                ? "0.0.0.0/0" : profile.allowedIps;
+        List<Long> excludedIpv4 = new ArrayList<Long>();
+        List<BigInteger> excludedIpv6 = new ArrayList<BigInteger>();
+        excludedIpv6.add(BigInteger.ONE);
+        for (InetAddress endpoint : endpoints) {
+            byte[] bytes = endpoint.getAddress();
+            if (bytes.length == 4) {
+                long value = ((bytes[0] & 0xffL) << 24)
+                        | ((bytes[1] & 0xffL) << 16)
+                        | ((bytes[2] & 0xffL) << 8)
+                        | (bytes[3] & 0xffL);
+                if (!excludedIpv4.contains(value)) excludedIpv4.add(value);
+            } else if (bytes.length == 16) {
+                BigInteger value = new BigInteger(1, bytes);
+                if (!excludedIpv6.contains(value)) excludedIpv6.add(value);
+            }
+        }
+        Collections.sort(excludedIpv4);
+        Collections.sort(excludedIpv6);
+
+        for (String entry : allowed.split(",")) {
+            String cidr = entry.trim();
+            if (cidr.length() == 0) continue;
+            String[] parts = cidr.split("/");
+            if (parts.length != 2) throw new IllegalArgumentException("Некорректный WireGuard AllowedIPs: " + cidr);
+            InetAddress network = InetAddress.getByName(parts[0].trim());
+            int prefix = Integer.parseInt(parts[1].trim());
+            byte[] bytes = network.getAddress();
+            int maxPrefix = bytes.length * 8;
+            if (prefix < 0 || prefix > maxPrefix) throw new IllegalArgumentException("Некорректная маска WireGuard AllowedIPs: " + cidr);
+
+            if (bytes.length == 4) {
+                long value = ((bytes[0] & 0xffL) << 24)
+                        | ((bytes[1] & 0xffL) << 16)
+                        | ((bytes[2] & 0xffL) << 8)
+                        | (bytes[3] & 0xffL);
+                int hostBits = 32 - prefix;
+                long block = 1L << hostBits;
+                long first = (value / block) * block;
+                long last = first + block - 1;
+                long loopbackFirst = 0x7f000000L;
+                long loopbackLast = 0x7fffffffL;
+                if (last < loopbackFirst || first > loopbackLast) {
+                    addIpv4Range(builder, first, last, excludedIpv4);
+                } else {
+                    if (first < loopbackFirst) addIpv4Range(builder, first, loopbackFirst - 1, excludedIpv4);
+                    if (last > loopbackLast) addIpv4Range(builder, loopbackLast + 1, last, excludedIpv4);
+                }
+            } else {
+                BigInteger value = new BigInteger(1, bytes);
+                int hostBits = 128 - prefix;
+                BigInteger block = BigInteger.ONE.shiftLeft(hostBits);
+                BigInteger first = value.divide(block).multiply(block);
+                BigInteger last = first.add(block).subtract(BigInteger.ONE);
+                addIpv6Range(builder, first, last, excludedIpv6);
+            }
+        }
+    }
+
+    private void addIpv4RoutesExcludingEndpoint(Builder builder, List<InetAddress> endpoints) {
+        List<Long> excluded = new ArrayList<Long>();
+        for (InetAddress address : endpoints) {
+            if (address instanceof Inet4Address) {
+                byte[] bytes = address.getAddress();
+                long value = ((bytes[0] & 0xffL) << 24)
+                        | ((bytes[1] & 0xffL) << 16)
+                        | ((bytes[2] & 0xffL) << 8)
+                        | (bytes[3] & 0xffL);
+                if (!excluded.contains(value)) excluded.add(value);
+            }
+        }
+        Collections.sort(excluded);
+        // Preserve 127.0.0.0/8 for loopback IPC, including Xray's local SOCKS endpoint.
+        addIpv4Range(builder, 0L, 0x7effffffL, excluded);
+        addIpv4Range(builder, 0x80000000L, 0xffffffffL, excluded);
+    }
+
+    private void addIpv4Range(Builder builder, long first, long last, List<Long> excluded) {
+        long cursor = first;
+        for (Long address : excluded) {
+            long value = address.longValue();
+            if (value < cursor || value > last) continue;
+            if (value > cursor) addCidrRange(builder, cursor, value - 1);
+            cursor = value + 1;
+            if (cursor > last) return;
+        }
+        if (cursor <= last) addCidrRange(builder, cursor, last);
+    }
+
+    private void addCidrRange(Builder builder, long first, long last) {
+        while (first <= last) {
+            long remaining = last - first + 1;
+            long alignedBlock = first == 0 ? (1L << 32) : Long.lowestOneBit(first);
+            long fittingBlock = Long.highestOneBit(remaining);
+            long block = Math.min(alignedBlock, fittingBlock);
+            int hostBits = Long.numberOfTrailingZeros(block);
+            int prefix = 32 - hostBits;
+            String ip = ((first >>> 24) & 255) + "." + ((first >>> 16) & 255) + "."
+                    + ((first >>> 8) & 255) + "." + (first & 255);
+            builder.addRoute(ip, prefix);
+            first += block;
+        }
+    }
+
+    private void addIpv6RoutesExcludingEndpoint(Builder builder, List<InetAddress> endpoints) throws Exception {
+        List<BigInteger> excluded = new ArrayList<BigInteger>();
+        excluded.add(BigInteger.ONE); // ::1 remains on the loopback interface.
+        for (InetAddress address : endpoints) {
+            byte[] bytes = address.getAddress();
+            if (bytes.length == 16) {
+                BigInteger value = new BigInteger(1, bytes);
+                if (!excluded.contains(value)) excluded.add(value);
+            }
+        }
+        Collections.sort(excluded);
+        BigInteger max = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE);
+        addIpv6Range(builder, BigInteger.ZERO, max, excluded);
+    }
+
+    private void addIpv6Range(Builder builder, BigInteger first, BigInteger last, List<BigInteger> excluded) throws Exception {
+        BigInteger cursor = first;
+        for (BigInteger address : excluded) {
+            if (address.compareTo(cursor) < 0 || address.compareTo(last) > 0) continue;
+            if (address.compareTo(cursor) > 0) addIpv6CidrRange(builder, cursor, address.subtract(BigInteger.ONE));
+            cursor = address.add(BigInteger.ONE);
+            if (cursor.compareTo(last) > 0) return;
+        }
+        if (cursor.compareTo(last) <= 0) addIpv6CidrRange(builder, cursor, last);
+    }
+
+    private void addIpv6CidrRange(Builder builder, BigInteger first, BigInteger last) throws Exception {
+        BigInteger cursor = first;
+        while (cursor.compareTo(last) <= 0) {
+            BigInteger remaining = last.subtract(cursor).add(BigInteger.ONE);
+            int alignmentBits = cursor.signum() == 0 ? 128 : cursor.getLowestSetBit();
+            int rangeBits = remaining.bitLength() - 1;
+            int hostBits = Math.min(alignmentBits, rangeBits);
+            BigInteger block = BigInteger.ONE.shiftLeft(hostBits);
+            byte[] source = cursor.toByteArray();
+            byte[] addressBytes = new byte[16];
+            int copyLength = Math.min(source.length, addressBytes.length);
+            System.arraycopy(source, source.length - copyLength, addressBytes, addressBytes.length - copyLength, copyLength);
+            String address = InetAddress.getByAddress(addressBytes).getHostAddress();
+            builder.addRoute(address, 128 - hostBits);
+            cursor = cursor.add(block);
         }
     }
 
@@ -1721,10 +2210,6 @@ public class UniversalVpnService extends VpnService {
     private void stopTunnel() {
         handler.removeCallbacksAndMessages(null);
         if (tunnelEngine != null) tunnelEngine.stop();
-        if (tunBridge != null) {
-            tunBridge.stop();
-            tunBridge = null;
-        }
         if (tunInterface != null) {
             try { tunInterface.close(); } catch (IOException ignored) {}
             tunInterface = null;
@@ -1802,8 +2287,10 @@ public class UniversalVpnService extends VpnService {
     content: `package ${pkg};
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.net.Uri;
@@ -1969,8 +2456,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (VpnProfile.PROTO_L2TP.equals(active.protocol)) {
-            LogStore.append(this, "L2TP", "Открываем системные настройки VPN Android 4.4.4 для " + active.server);
-            startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+            showL2tpSystemSettings(active);
             return;
         }
         pendingProfile = active;
@@ -1980,6 +2466,29 @@ public class MainActivity extends Activity {
         } else {
             startVpn(active);
         }
+    }
+
+    private void showL2tpSystemSettings(final VpnProfile profile) {
+        StringBuilder details = new StringBuilder();
+        details.append("Android 4.4.4 управляет L2TP/IPsec системно. На API 19 стороннее приложение не может создать такой профиль программно.\\n\\n")
+                .append("Тип: L2TP/IPsec PSK\\n")
+                .append("Сервер: ").append(profile.server).append("\\n")
+                .append("Общий ключ: ").append(profile.ipsecPsk == null ? "" : profile.ipsecPsk).append("\\n")
+                .append("Имя пользователя: ").append(profile.username == null ? "" : profile.username).append("\\n")
+                .append("Пароль: ").append(profile.password == null ? "" : profile.password).append("\\n\\n")
+                .append("Нажмите «Открыть настройки», создайте профиль L2TP/IPsec PSK и введите эти данные.");
+        new AlertDialog.Builder(this)
+                .setTitle("Настройка системного VPN")
+                .setMessage(details.toString())
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Открыть настройки", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        LogStore.append(MainActivity.this, "L2TP", "Открываем системные настройки VPN Android 4.4.4 для " + profile.server);
+                        startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+                    }
+                })
+                .show();
     }
 
     @Override
@@ -2034,7 +2543,12 @@ public class MainActivity extends Activity {
     content: `package ${pkg}.ui;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -2046,7 +2560,11 @@ import ${pkg}.config.ProfileRepository;
 import ${pkg}.config.VpnProfile;
 import ${pkg}.parser.ConfigParser;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+
 public class ProfileEditorActivity extends Activity {
+    private static final int REQ_OPEN_CONFIG = 2001;
     private ProfileRepository repository;
     private EditText nameInput;
     private EditText configInput;
@@ -2061,7 +2579,15 @@ public class ProfileEditorActivity extends Activity {
         nameInput = (EditText) findViewById(R.id.et_profile_name);
         configInput = (EditText) findViewById(R.id.et_profile_config);
         Button saveBtn = (Button) findViewById(R.id.btn_save_profile);
+        Button importBtn = (Button) findViewById(R.id.btn_import_profile);
         Button deleteBtn = (Button) findViewById(R.id.btn_delete_profile);
+
+        importBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                chooseConfigFile();
+            }
+        });
 
         editingId = getIntent().getStringExtra(UniversalVpnService.EXTRA_PROFILE_ID);
         if (editingId != null) {
@@ -2089,6 +2615,59 @@ public class ProfileEditorActivity extends Activity {
                 }
             }
         });
+    }
+
+    private void chooseConfigFile() {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("*/*");
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(picker, REQ_OPEN_CONFIG);
+        } catch (ActivityNotFoundException e) {
+            Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+            fallback.setType("*/*");
+            fallback.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(fallback, REQ_OPEN_CONFIG);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_OPEN_CONFIG || resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null) return;
+        try {
+            InputStream input = getContentResolver().openInputStream(uri);
+            if (input == null) throw new IllegalStateException("Не удалось открыть выбранный файл.");
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+            input.close();
+            configInput.setText(output.toString("UTF-8"));
+
+            Cursor cursor = getContentResolver().query(uri, null, null, null, null);
+            if (cursor != null) {
+                try {
+                    int column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (column >= 0 && cursor.moveToFirst()
+                            && nameInput.getText().toString().trim().length() == 0) {
+                        String filename = cursor.getString(column);
+                        if (filename != null) {
+                            int dot = filename.lastIndexOf('.');
+                            nameInput.setText(dot > 0 ? filename.substring(0, dot) : filename);
+                        }
+                    }
+                } finally {
+                    cursor.close();
+                }
+            }
+            Toast.makeText(this, "Файл загружен. Проверьте конфигурацию и нажмите «Сохранить».", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Не удалось прочитать файл: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     private void save() {
@@ -2493,6 +3072,15 @@ public class BootReceiver extends BroadcastReceiver {
             android:typeface="monospace" />
 
         <Button
+            android:id="@+id/btn_import_profile"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_happ_button_secondary"
+            android:text="@string/action_import_file"
+            android:textColor="@color/happ_text_primary" />
+
+        <Button
             android:id="@+id/btn_save_profile"
             android:layout_width="match_parent"
             android:layout_height="48dp"
@@ -2586,6 +3174,7 @@ public class BootReceiver extends BroadcastReceiver {
     <string name="action_connect">Подключить</string>
     <string name="action_disconnect">Отключить</string>
     <string name="action_add_profile">Добавить профиль</string>
+    <string name="action_import_file">Загрузить конфигурацию из файла</string>
     <string name="action_save">Сохранить</string>
     <string name="action_delete">Удалить</string>
     <string name="action_copy">Копировать</string>
@@ -2593,7 +3182,7 @@ public class BootReceiver extends BroadcastReceiver {
     <string name="title_edit_profile">Редактор профиля</string>
     <string name="title_logs">Логи</string>
     <string name="hint_profile_name">Название профиля (необязательно)</string>
-    <string name="hint_profile_config">Вставьте ss://, vless://, trojan://, vmess://, socks5:// или содержимое .ovpn / WireGuard .conf</string>
+    <string name="hint_profile_config">Вставьте VPN-ссылку, содержимое .ovpn/WireGuard .conf или L2TP/IPsec PSK</string>
 </resources>
 `,
   });
@@ -2670,83 +3259,288 @@ public class BootReceiver extends BroadcastReceiver {
     path: 'scripts/build-native.sh',
     category: 'scripts',
     language: 'bash',
-    description: 'Реальный скрипт загрузки Mozilla cacert.pem и кросс-компиляции бинарников под Android 4.4.4 (API 19, NDK r21e).',
+    description: 'Сборка HEV JNI, wireguard-go Android JNI и Xray для API 19 и выбранных 32-битных ABI. OpenVPN adapter не подменяется фиктивным бинарником.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Требования:
-#   - Android NDK r21e (последняя LTS ветка с полной поддержкой android-19 / KitKat)
-#   - Go 1.20+ (для wireguard-go и Xray-core под GOOS=android GOARCH=arm GOARM=7)
-#   - curl, git, cmake, make
-
+# Reproducible upstream revisions whose Android/JNI interfaces are reflected in the Java templates.
+HEV_REV=f07a24852ef48b90173d2621633e798db0365e75
+WIREGUARD_ANDROID_REV=e7b3a3c118836e112620b1302a8ba1873ad4daac
+XRAY_REV=8822721443495f2e03a5eb468924d522b87d6b7d
 API=19
-ABI="${config.targetAbi === 'x86' ? 'x86' : 'armeabi-v7a'}"
-NDK_HOME="\${ANDROID_NDK_HOME:?Укажите переменную ANDROID_NDK_HOME (рекомендуется NDK r21e)}"
-JNI_DIR="app/src/main/jniLibs/\${ABI}"
-ASSETS_DIR="app/src/main/assets"
-BUILD_TMP=".native-build"
+PACKAGE_NAME="${pkg}"
+TARGET_ABI="${config.targetAbi}"
+BUILD_HEV="${config.includeProtocols.tun2socks}"
+BUILD_WIREGUARD="${config.includeProtocols.wireguard}"
+BUILD_XRAY="${config.includeProtocols.xray}"
+BUNDLE_MOZILLA_CA="${config.bundleMozillaCa}"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+JNI_ROOT="$ROOT_DIR/app/src/main/jniLibs"
+ASSETS_DIR="$ROOT_DIR/app/src/main/assets"
+LICENSES_DIR="$ASSETS_DIR/third-party-licenses"
+BUILD_TMP="$ROOT_DIR/.native-build"
 
-mkdir -p "\${JNI_DIR}" "\${ASSETS_DIR}" "\${BUILD_TMP}"
+case "$TARGET_ABI" in
+  armeabi-v7a) ABIS=(armeabi-v7a) ;;
+  x86) ABIS=(x86) ;;
+  both) ABIS=(armeabi-v7a x86) ;;
+  *) echo "Unsupported 32-bit ABI selection: $TARGET_ABI" >&2; exit 2 ;;
+esac
 
-${
-  config.bundleMozillaCa
-    ? `echo "[1/5] Загрузка актуального корневого сертификатного бандла Mozilla (исправляет DST Root CA X3 в KitKat)..."
-curl -fsSL https://curl.se/ca/cacert.pem -o "\${ASSETS_DIR}/cacert.pem"`
-    : `echo "[1/5] Встраивание cacert.pem отключено в настройках."`
+JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+mkdir -p "$JNI_ROOT" "$ASSETS_DIR" "$BUILD_TMP"
+for ABI in armeabi-v7a x86; do
+  rm -f "$JNI_ROOT/$ABI/libhev-socks5-tunnel.so" "$JNI_ROOT/$ABI/libwg-go.so" "$JNI_ROOT/$ABI/libxray.so"
+done
+rm -f "$ASSETS_DIR/cacert.pem"
+rm -rf "$LICENSES_DIR"
+mkdir -p "$LICENSES_DIR"
+
+fetch_revision() {
+  local url="$1" destination="$2" revision="$3"
+  if [ ! -d "$destination/.git" ]; then
+    git clone --filter=blob:none --no-checkout "$url" "$destination"
+  fi
+  git -C "$destination" fetch --depth=1 origin "$revision"
+  git -C "$destination" checkout --detach "$revision"
+  git -C "$destination" submodule update --init --recursive
 }
 
-${
-  config.includeProtocols.xray
-    ? `echo "[2/5] Сборка Xray-core (VLESS / Trojan / VMess) -> libxray.so..."
-if [ ! -d "\${BUILD_TMP}/Xray-core" ]; then
-  git clone --depth 1 https://github.com/XTLS/Xray-core.git "\${BUILD_TMP}/Xray-core"
+copy_required_license() {
+  local source="$1" destination="$2"
+  [ -s "$source" ] || { echo "Required upstream license file missing: $source" >&2; exit 2; }
+  cp "$source" "$LICENSES_DIR/$destination"
+}
+
+copy_go_module_licenses() {
+  local module_root="$1" label="$2" module_list="$BUILD_TMP/$2-modules.tsv"
+  (
+    cd "$module_root"
+    go mod download
+    go list -m -f '{{printf "%s\\t%s" .Path .Dir}}' all > "$module_list"
+  )
+  while IFS=$'\\t' read -r module module_dir; do
+    [ -n "$module" ] && [ -d "$module_dir" ] || continue
+    [ "$module_dir" != "$module_root" ] || continue
+    for license_file in \\
+      "$module_dir"/LICENSE "$module_dir"/LICENSE.* \\
+      "$module_dir"/COPYING "$module_dir"/COPYING.* \\
+      "$module_dir"/NOTICE "$module_dir"/NOTICE.*; do
+      [ -s "$license_file" ] || continue
+      mkdir -p "$LICENSES_DIR/go-modules/$module"
+      cp "$license_file" "$LICENSES_DIR/go-modules/$module/"
+    done
+  done < "$module_list"
+}
+
+version_at_least() {
+  awk -v have="$1" -v need="$2" 'BEGIN {
+    split(have, h, "."); split(need, n, ".");
+    for (i = 1; i <= 3; i++) {
+      hv = h[i] + 0; nv = n[i] + 0;
+      if (hv > nv) exit 0;
+      if (hv < nv) exit 1;
+    }
+    exit 0;
+  }'
+}
+
+require_go() {
+  local required="$1" actual
+  command -v go >/dev/null 2>&1 || { echo "Go $required or newer is required for selected native engines." >&2; exit 2; }
+  actual="$(go env GOVERSION | sed 's/^go//')"
+  version_at_least "$actual" "$required" || { echo "Go $required or newer is required; found $actual." >&2; exit 2; }
+}
+
+setup_arch() {
+  local abi="$1"
+  if [ "$abi" = "armeabi-v7a" ]; then
+    GOARCH=arm
+    GOARM=7
+    ANDROID_CC="$TOOLCHAIN/bin/armv7a-linux-androideabi\${API}-clang"
+  else
+    GOARCH=386
+    GOARM=
+    ANDROID_CC="$TOOLCHAIN/bin/i686-linux-android\${API}-clang"
+  fi
+  [ -x "$ANDROID_CC" ] || { echo "Android C compiler not found: $ANDROID_CC" >&2; exit 2; }
+}
+
+NEED_NDK=false
+if [ "$BUILD_HEV" = "true" ] || [ "$BUILD_WIREGUARD" = "true" ]; then NEED_NDK=true; fi
+if [ "$NEED_NDK" = "true" ]; then
+  NDK_HOME="$(printenv ANDROID_NDK_HOME || printenv ANDROID_NDK_ROOT || true)"
+  [ -n "$NDK_HOME" ] || { echo "Set ANDROID_NDK_HOME to an Android NDK that can target android-19." >&2; exit 2; }
+  NDK_BUILD="$NDK_HOME/ndk-build"
+  [ -x "$NDK_BUILD" ] || { echo "ndk-build not found under $NDK_HOME." >&2; exit 2; }
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) HOST_TAG=linux-x86_64 ;;
+    Linux-aarch64|Linux-arm64) HOST_TAG=linux-aarch64 ;;
+    Darwin-x86_64) HOST_TAG=darwin-x86_64 ;;
+    Darwin-arm64) HOST_TAG=darwin-arm64 ;;
+    *) echo "Unsupported NDK host: $(uname -s)-$(uname -m)" >&2; exit 2 ;;
+  esac
+  TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG"
+  [ -d "$TOOLCHAIN" ] || { echo "NDK toolchain not found: $TOOLCHAIN" >&2; exit 2; }
 fi
-(cd "\${BUILD_TMP}/Xray-core" && \\
-  GOOS=android GOARCH=${config.targetAbi === 'x86' ? '386' : 'arm GOARM=7'} CGO_ENABLED=0 \\
-  go build -trimpath -ldflags "-s -w" -o "../../\${JNI_DIR}/libxray.so" ./main)`
-    : `echo "[2/5] Xray-core пропущен."`
-}
 
-${
-  config.includeProtocols.wireguard
-    ? `echo "[3/5] Сборка wireguard-go (userspace WireGuard для ядра 3.4/3.10) -> libwg.so..."
-if [ ! -d "\${BUILD_TMP}/wireguard-go" ]; then
-  git clone --depth 1 https://git.zx2c4.com/wireguard-go "\${BUILD_TMP}/wireguard-go"
+if [ "$BUILD_WIREGUARD" = "true" ]; then require_go 1.24.3; fi
+if [ "$BUILD_XRAY" = "true" ]; then require_go 1.27; fi
+
+if [ "$BUNDLE_MOZILLA_CA" = "true" ]; then
+  command -v curl >/dev/null 2>&1 || { echo "curl is required to download cacert.pem." >&2; exit 2; }
+  echo "[1/4] Downloading Mozilla CA bundle..."
+  curl -fsSL --retry 3 https://curl.se/ca/cacert.pem -o "$ASSETS_DIR/cacert.pem"
+else
+  echo "[1/4] Mozilla CA bundle disabled."
 fi
-(cd "\${BUILD_TMP}/wireguard-go" && \\
-  GOOS=android GOARCH=${config.targetAbi === 'x86' ? '386' : 'arm GOARM=7'} CGO_ENABLED=0 \\
-  go build -trimpath -ldflags "-s -w" -o "../../\${JNI_DIR}/libwg.so" .)`
-    : `echo "[3/5] WireGuard пропущен."`
-}
 
-${
-  config.includeProtocols.tun2socks
-    ? `echo "[4/5] Сборка badvpn-tun2socks и sslocal..."
-if [ ! -d "\${BUILD_TMP}/badvpn" ]; then
-  git clone --depth 1 https://github.com/ambrop72/badvpn.git "\${BUILD_TMP}/badvpn"
+if [ "$BUILD_HEV" = "true" ]; then
+  echo "[2/4] Building HEV SOCKS5 tunnel for Android API $API..."
+  HEV_DIR="$BUILD_TMP/hev-socks5-tunnel"
+  fetch_revision https://github.com/heiher/hev-socks5-tunnel.git "$HEV_DIR" "$HEV_REV"
+  copy_required_license "$HEV_DIR/LICENSE" "HEV-MIT.txt"
+  for ABI in "\${ABIS[@]}"; do
+    echo "  ABI: $ABI"
+    (
+      cd "$HEV_DIR"
+      "$NDK_BUILD" -j"$JOBS" \\
+        NDK_PROJECT_PATH="$HEV_DIR" \\
+        APP_BUILD_SCRIPT="$HEV_DIR/Android.mk" \\
+        NDK_APPLICATION_MK="$HEV_DIR/Application.mk" \\
+        APP_PLATFORM="android-$API" \\
+        APP_ABI="$ABI" \\
+        NDK_OUT="$BUILD_TMP/hev-obj-$ABI" \\
+        NDK_LIBS_OUT="$JNI_ROOT"
+    )
+    [ -s "$JNI_ROOT/$ABI/libhev-socks5-tunnel.so" ] || { echo "HEV shared library missing for $ABI." >&2; exit 1; }
+  done
+else
+  echo "[2/4] HEV tunnel disabled."
 fi
-TOOLCHAIN="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64"
-TARGET="${config.targetAbi === 'x86' ? 'i686-linux-android' : 'armv7a-linux-androideabi'}"
-cmake -S "\${BUILD_TMP}/badvpn" -B "\${BUILD_TMP}/badvpn-build" \\
-  -DCMAKE_TOOLCHAIN_FILE="\${NDK_HOME}/build/cmake/android.toolchain.cmake" \\
-  -DANDROID_ABI="\${ABI}" -DANDROID_PLATFORM="android-\${API}" \\
-  -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_TUN2SOCKS=1
-cmake --build "\${BUILD_TMP}/badvpn-build" -j4
-cp "\${BUILD_TMP}/badvpn-build/tun2socks/badvpn-tun2socks" "\${JNI_DIR}/libtun2socks.so"
-echo "Готово: \${JNI_DIR}/libtun2socks.so"`
-    : `echo "[4/5] tun2socks пропущен."`
+
+if [ "$BUILD_WIREGUARD" = "true" ]; then
+  echo "[3/4] Building WireGuard Android JNI backend..."
+  WG_ANDROID_DIR="$BUILD_TMP/wireguard-android"
+  fetch_revision https://github.com/WireGuard/wireguard-android.git "$WG_ANDROID_DIR" "$WIREGUARD_ANDROID_REV"
+  copy_required_license "$WG_ANDROID_DIR/COPYING" "WireGuard-Android-Apache-2.0.txt"
+  WG_GO_DIR="$WG_ANDROID_DIR/tunnel/tools/libwg-go"
+  cat > "$WG_GO_DIR/jni.c" <<'JNI_C'
+#include <jni.h>
+#include <stdlib.h>
+
+struct go_string { const char *str; long n; };
+extern int wgTurnOn(struct go_string ifname, int tun_fd, struct go_string settings);
+extern void wgTurnOff(int handle);
+extern int wgGetSocketV4(int handle);
+extern int wgGetSocketV6(int handle);
+extern char *wgVersion(void);
+
+static jint nativeTurnOn(JNIEnv *env, jclass klass, jstring ifname, jint tun_fd, jstring settings) {
+    const char *name = (*env)->GetStringUTFChars(env, ifname, NULL);
+    const char *config = (*env)->GetStringUTFChars(env, settings, NULL);
+    if (name == NULL || config == NULL) {
+        if (name != NULL) (*env)->ReleaseStringUTFChars(env, ifname, name);
+        if (config != NULL) (*env)->ReleaseStringUTFChars(env, settings, config);
+        return -1;
+    }
+    struct go_string go_name = { name, (*env)->GetStringUTFLength(env, ifname) };
+    struct go_string go_config = { config, (*env)->GetStringUTFLength(env, settings) };
+    int result = wgTurnOn(go_name, tun_fd, go_config);
+    (*env)->ReleaseStringUTFChars(env, ifname, name);
+    (*env)->ReleaseStringUTFChars(env, settings, config);
+    return result;
 }
 
-${
-  config.includeProtocols.openvpn
-    ? `echo "[5/5] Подготовка OpenVPN 2.5 (libovpn.so)..."
-echo "Рекомендуемый путь: собери OpenVPN 2.5 + OpenSSL 1.1.1 + LZO с ANDROID_NDK_HOME=\${NDK_HOME}, API=\${API}, ABI=\${ABI}"
-echo "и скопируй бинарник в \${JNI_DIR}/libovpn.so (см. README.md)."`
-    : `echo "[5/5] OpenVPN пропущен."`
+static void nativeTurnOff(JNIEnv *env, jclass klass, jint handle) { wgTurnOff(handle); }
+static jint nativeGetSocketV4(JNIEnv *env, jclass klass, jint handle) { return wgGetSocketV4(handle); }
+static jint nativeGetSocketV6(JNIEnv *env, jclass klass, jint handle) { return wgGetSocketV6(handle); }
+static jstring nativeVersion(JNIEnv *env, jclass klass) {
+    char *version = wgVersion();
+    if (version == NULL) return NULL;
+    jstring result = (*env)->NewStringUTF(env, version);
+    free(version);
+    return result;
 }
 
-echo "Проверка готовых бинарников:"
-ls -lh "\${JNI_DIR}" || true
+static JNINativeMethod methods[] = {
+    { "wgTurnOn", "(Ljava/lang/String;ILjava/lang/String;)I", (void *)nativeTurnOn },
+    { "wgTurnOff", "(I)V", (void *)nativeTurnOff },
+    { "wgGetSocketV4", "(I)I", (void *)nativeGetSocketV4 },
+    { "wgGetSocketV6", "(I)I", (void *)nativeGetSocketV6 },
+    { "wgVersion", "()Ljava/lang/String;", (void *)nativeVersion },
+};
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    jclass klass = (*env)->FindClass(env, "${pkgPath}/net/WireGuardNative");
+    if (klass == NULL) return JNI_ERR;
+    jint result = (*env)->RegisterNatives(env, klass, methods, sizeof(methods) / sizeof(methods[0]));
+    (*env)->DeleteLocalRef(env, klass);
+    return result == JNI_OK ? JNI_VERSION_1_6 : JNI_ERR;
+}
+JNI_C
+
+  for ABI in "\${ABIS[@]}"; do
+    echo "  ABI: $ABI"
+    setup_arch "$ABI"
+    OUT_DIR="$BUILD_TMP/wg-go-$ABI"
+    JNI_DIR="$JNI_ROOT/$ABI"
+    mkdir -p "$OUT_DIR" "$JNI_DIR"
+    (
+      cd "$WG_GO_DIR"
+      env GOOS=android GOARCH="$GOARCH" GOARM="$GOARM" CGO_ENABLED=1 CC="$ANDROID_CC" \\
+        CGO_LDFLAGS="-Wl,-soname,libwg-go.so" \\
+        go build -tags linux -trimpath -buildvcs=false \\
+          -ldflags="-s -w -buildid= -X golang.zx2c4.com/wireguard/ipc.socketDirectory=/data/data/$PACKAGE_NAME/cache/wireguard" \\
+          -buildmode=c-shared -o "$OUT_DIR/libwg-go.so" .
+    )
+    cp "$OUT_DIR/libwg-go.so" "$JNI_DIR/libwg-go.so"
+    chmod 755 "$JNI_DIR/libwg-go.so"
+  done
+  copy_go_module_licenses "$WG_GO_DIR" "wireguard"
+else
+  echo "[3/4] WireGuard userspace disabled."
+fi
+
+if [ "$BUILD_XRAY" = "true" ]; then
+  echo "[4/4] Building Xray-core for Android (Go 1.27+)..."
+  XRAY_DIR="$BUILD_TMP/Xray-core"
+  fetch_revision https://github.com/XTLS/Xray-core.git "$XRAY_DIR" "$XRAY_REV"
+  copy_required_license "$XRAY_DIR/LICENSE" "Xray-MPL-2.0.txt"
+  for ABI in "\${ABIS[@]}"; do
+    echo "  ABI: $ABI"
+    if [ "$ABI" = "armeabi-v7a" ]; then GOARCH=arm; GOARM=7; else GOARCH=386; GOARM=; fi
+    JNI_DIR="$JNI_ROOT/$ABI"
+    OUT_DIR="$BUILD_TMP/xray-$ABI"
+    mkdir -p "$JNI_DIR" "$OUT_DIR"
+    (
+      cd "$XRAY_DIR"
+      env GOOS=android GOARCH="$GOARCH" GOARM="$GOARM" CGO_ENABLED=0 \\
+        go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" \\
+          -o "$OUT_DIR/libxray.so" ./main
+    )
+    cp "$OUT_DIR/libxray.so" "$JNI_DIR/libxray.so"
+    chmod 755 "$JNI_DIR/libxray.so"
+  done
+  copy_go_module_licenses "$XRAY_DIR" "xray"
+else
+  echo "[4/4] Xray-core disabled."
+fi
+
+if [ "${config.includeProtocols.openvpn}" = "true" ]; then
+  echo "NOTICE: No OpenVPN Android TUN/protect JNI adapter is built by this script; libovpn.so must not be treated as supported until that adapter is supplied."
+fi
+{
+  echo "Native components and pinned source revisions:"
+  if [ "$BUILD_HEV" = "true" ]; then echo "HEV SOCKS5 tunnel: https://github.com/heiher/hev-socks5-tunnel/tree/\${HEV_REV} (MIT)"; fi
+  if [ "$BUILD_WIREGUARD" = "true" ]; then echo "WireGuard Android JNI: https://github.com/WireGuard/wireguard-android/tree/\${WIREGUARD_ANDROID_REV} (Apache-2.0; Go module licenses are copied alongside)"; fi
+  if [ "$BUILD_XRAY" = "true" ]; then echo "Xray-core: https://github.com/XTLS/Xray-core/tree/\${XRAY_REV} (MPL-2.0; source is available at this pinned revision)"; fi
+  echo "License texts are included in this directory and app/src/main/assets/third-party-licenses inside the APK."
+} > "$LICENSES_DIR/README.txt"
+echo "Native build outputs:"
+find "$JNI_ROOT" -type f -name '*.so' -print
 `,
   });
 
@@ -2759,13 +3553,18 @@ ls -lh "\${JNI_DIR}" || true
 set -euo pipefail
 
 echo "Проверка наличия Android SDK..."
-: "\${ANDROID_HOME:?\${ANDROID_SDK_ROOT:?Укажите ANDROID_HOME или ANDROID_SDK_ROOT}}"
+SDK_ROOT="\${ANDROID_HOME:-\${ANDROID_SDK_ROOT:-}}"
+if [ -z "$SDK_ROOT" ]; then
+  echo "Укажите ANDROID_HOME или ANDROID_SDK_ROOT." >&2
+  exit 2
+fi
+export ANDROID_HOME="$SDK_ROOT"
 
 echo "Сборка Debug APK для Android 4.4.4 (API 19)..."
 if [ -x "./gradlew" ]; then
-  ./gradlew assembleDebug
+  ./gradlew --no-daemon assembleDebug
 else
-  gradle assembleDebug
+  gradle --no-daemon assembleDebug
 fi
 
 APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
@@ -2783,57 +3582,64 @@ fi
     path: 'README.md',
     category: 'docs',
     language: 'markdown',
-    description: 'Полная инструкция по сборке реального APK под Android 4.4.4 (API 19) без симуляции.',
-    content: `# ${config.appName} (Android 4.4.4 / API 19)
+    description: 'Инструкция по сборке проекта Android API 19 с явным перечнем реализованных и неподтверждённых протоколов.',
+    content: `# ${config.appName} — проект Android 4.4.4 (API 19)
 
-Полноценный проект нативного VPN-клиента для **Android 4.4.4 KitKat (API 19)** на базе системного \`android.net.VpnService\`.
+Экспорт содержит исходники Android-приложения и сценарии сборки для выбранной конфигурации. **Это не готовый APK и не подтверждение работоспособности на устройстве.** Проект в текущем состоянии не реализует все запрошенные протоколы.
 
-- **Пакет:** \`${pkg}\`
-- **minSdkVersion / targetSdkVersion:** \`${config.minSdkVersion}\` / \`${config.targetSdkVersion}\`
-- **Целевая архитектура (ABI):** \`${config.targetAbi}\`
-- **DNS / MTU по умолчанию:** \`${config.defaultDnsPrimary}, ${config.defaultDnsSecondary}\` / \`${config.defaultMtu}\`
-- **Включено профилей:** \`${profiles.length}\`
+- Package: ${pkg}
+- minSdkVersion: 19
+- targetSdkVersion: ${targetSdkVersion}
+- ABI: ${config.targetAbi}
+- Встроенных профилей: ${profiles.length}
 
-## Почему этот проект реально работает на Android 4.4.4
+## Текущий статус протоколов
 
-1. **Java 7 (без AndroidX и desugaring):** код компилируется напрямую под среду выполнения Dalvik в KitKat без ошибок \`NoSuchMethodError\`.
-2. **Упаковка нативных бинарников в \`nativeLibraryDir\`:** на Android 4.4.4 запуск исполняемых файлов из \`/data/data\` может блокироваться флагами монтирования, поэтому \`libovpn.so\`, \`libtun2socks.so\`, \`libsslocal.so\`, \`libwg.so\` и \`libxray.so\` размещаются в \`jniLibs/<abi>/\` и запускаются из \`applicationInfo.nativeLibraryDir\`.
-3. **Защита исходящих сокетов (\`TunBridge\`):** реализован UNIX-сокет \`protect_path\`, через который нативный движок передаёт дескриптор сокета в \`VpnService.protect(fd)\`, исключая зацикливание трафика в \`tun0\`.
-4. **TLS 1.2 + свежий \`cacert.pem\`:** \`SslCompatHelper\` включает TLS 1.2 в системном OpenSSL 1.0.1e, а бандл Mozilla \`cacert.pem\` обходит истёкший в 2021 году корневой сертификат DST Root CA X3.
-5. **Шифрование секретов под API 19:** \`SecretCipher\` использует \`KeyPairGeneratorSpec\` (API 18+), а не \`KeyGenParameterSpec\` (API 23+).
+| Протокол | Путь в проекте | Ограничение |
+| --- | --- | --- |
+| SOCKS5 | HEV SOCKS5 tunnel через JNI, класс hev.htproxy.TProxyService | Нужны успешная native-сборка и тест на устройстве API 19. |
+| Shadowsocks | Xray outbound → локальный SOCKS → HEV | Нужны Xray и HEV binaries; совместимость методов/транспорта не подтверждена устройством. |
+| VLESS / Trojan / VMess | Xray outbound → локальный SOCKS → HEV | Нужны Xray и HEV binaries; отдельные функции и варианты транспорта могут не поддерживаться текущим генератором конфигурации. |
+| WireGuard | wireguard-go Android JNI, передача TUN fd и protect() UDP sockets | Требуются совместимые NDK/Go native builds и проверка трафика на API 19; одной компиляции недостаточно. |
+| OpenVPN | Не реализован | Нет Android adapter, передающего TUN fd и защищающего сокеты; попытка подключения завершается ошибкой. |
+| L2TP/IPsec PSK | Переход в системные настройки Android | Профиль надо создать и подключить вручную; приложение не управляет системным racoon/mtpd. |
 
-## Пошаговая сборка реального APK
+Android 4.4.4 не предоставляет стороннему приложению системный VPN lockdown; маршрутизация из VpnService не гарантирует защиту от утечки при остановке туннеля.
 
-### 1. Требуемые инструменты
-- **JDK 8** (или JDK 11 для Gradle 6.7.1)
-- **Android SDK Platform ${config.compileSdkVersion}** и **Build-Tools 29.0.3**
-- **Android NDK r21e** (последняя LTS-ветка с полной поддержкой \`android-19\`)
-- **Go 1.20+** (если нужен WireGuard userspace или Xray-core для VLESS/Trojan/VMess)
+## Сборка native engines
 
-### 2. Подготовка нативных бинарников и сертификатов
-\`\`\`bash
-export ANDROID_NDK_HOME=/путь/к/android-ndk-r21e
+Нужны Git, curl, Android NDK с поддержкой API 19 и Go:
+
+- WireGuard Android JNI: Go 1.24.3 или новее.
+- Xray-core на закреплённой ревизии: Go 1.27 или новее.
+- HEV собирается через ndk-build для выбранных 32-битных ABI.
+
+Сценарий закрепляет конкретные upstream revisions, помещает библиотеки в app/src/main/jniLibs, сохраняет лицензионные тексты в app/src/main/assets/third-party-licenses и скачивает Mozilla CA bundle, если эта опция включена:
+
+~~~bash
+export ANDROID_NDK_HOME=/path/to/android-ndk
 chmod +x scripts/build-native.sh scripts/build-apk.sh
 ./scripts/build-native.sh
-\`\`\`
+~~~
 
-Для **OpenVPN** также можно взять готовые проверенные сборки \`libovpn.so\` (OpenVPN 2.5 + OpenSSL 1.1.1 + LZO для \`${config.targetAbi}\`, API 19) и положить их в \`app/src/main/jniLibs/${config.targetAbi === 'x86' ? 'x86' : 'armeabi-v7a'}/libovpn.so\`.
+Используются HEV f07a24852ef48b90173d2621633e798db0365e75, WireGuard Android e7b3a3c118836e112620b1302a8ba1873ad4daac и Xray-core 8822721443495f2e03a5eb468924d522b87d6b7d. Исходный код доступен по ссылкам в сгенерируемом файле third-party-licenses/README.txt.
 
-Для **Shadowsocks** положите \`libsslocal.so\` (\`shadowsocks-libev\` или \`sing-box\` под ARMv7) в ту же папку.
+Сборка OpenVPN намеренно не подменяется произвольным CLI-файлом: для неё нужен отдельный Android TUN/protect adapter. Включение пункта OpenVPN в настройках не добавляет такой adapter.
 
-### 3. Компиляция APK
-\`\`\`bash
-export ANDROID_HOME=/путь/к/android-sdk
+## Сборка APK
+
+Для Gradle нужен JDK 8 или 11 и версия Gradle, совместимая с Android Gradle Plugin 4.2.2 (рекомендуется JDK 11 и Gradle 6.7.1). Установите Android SDK Platform ${config.compileSdkVersion} и Build-Tools 29.0.3:
+
+~~~bash
+export ANDROID_HOME=/path/to/android-sdk
 ./scripts/build-apk.sh
-\`\`\`
+~~~
 
-### 4. Установка на устройство Android 4.4.4
-\`\`\`bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-\`\`\`
+Генератор не включает готовый APK или нативные библиотеки: их создают предыдущие команды сборки. Сценарий собирает Debug APK. Даже успешная компиляция не подтверждает работу VPN-трафика — перед распространением проверьте установку, запуск и каждый нужный протокол на реальном Android 4.4.4 устройстве.
 
-## Важно про безопасность
-В файле \`app/src/main/assets/profiles/index.json\` находятся профили, которые вы добавили в конструкторе. Если вы не хотите хранить пароли/ключи внутри APK, удалите их из этого файла перед сборкой и импортируйте профили уже на устройстве через экран **«Добавить профиль»** или по ссылке (\`ss://\`, \`vless://\`, \`trojan://\`, \`vmess://\`, \`socks5://\`).
+## Данные профилей и безопасность
+
+Профили, включённые при экспорте, сохраняются в app/src/main/assets/profiles/index.json. Удалите этот файл/секреты перед распространением APK, если не хотите встраивать пароли и ключи в пакет. Локальное хранилище пытается шифровать секреты через AndroidKeyStore, но при ошибке KeyStore текущая реализация сохраняет их открытым текстом; это не следует считать защищённым хранилищем. Встроенная копия профиля в assets всегда остаётся незашифрованной.
 `,
   });
 
