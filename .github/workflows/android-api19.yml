@@ -139,10 +139,18 @@ jobs:
           grep -F "targetSdkVersion:'19'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
           "$ANDROID_HOME/build-tools/29.0.3/apksigner" verify --verbose "$APK"
           for ABI in armeabi-v7a x86; do
-            for LIB in libhev-socks5-tunnel.so libwg-go.so libxray.so; do
-              unzip -l "$APK" "lib/$ABI/$LIB" | grep -F "lib/$ABI/$LIB"
+            for LIB in libhev-socks5-tunnel.so libwg-go.so; do
+              ENTRY="lib/$ABI/$LIB"
+              if ! unzip -l "$APK" "$ENTRY" | grep -F "$ENTRY"; then
+                echo "::error title=APK native library missing::$ENTRY was not packaged"
+                exit 1
+              fi
             done
           done
+          if unzip -l "$APK" | grep -F 'libxray.so'; then
+            echo "::error title=Unsupported Xray binary packaged::API 19 target must not include libxray.so"
+            exit 1
+          fi
           sha256sum "$APK" | tee "$GITHUB_WORKSPACE/build/SHA256SUMS"
 
       - name: Smoke-test install and launch on Android 4.4.4 API 19
