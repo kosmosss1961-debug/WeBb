@@ -3297,14 +3297,36 @@ rm -f "$ASSETS_DIR/cacert.pem"
 rm -rf "$LICENSES_DIR"
 mkdir -p "$LICENSES_DIR"
 
+retry_git() {
+  local attempt=1 status
+  while true; do
+    if "$@"; then return 0; else status=$?; fi
+    if [ "$attempt" -ge 3 ]; then
+      echo "Git operation failed after $attempt attempts: $*" >&2
+      return "$status"
+    fi
+    echo "Git operation failed (attempt $attempt/3); retrying in $((attempt * 5))s." >&2
+    sleep "$((attempt * 5))"
+    attempt=$((attempt + 1))
+  done
+}
+
 fetch_revision() {
-  local url="$1" destination="$2" revision="$3"
+  local url="$1" destination="$2" revision="$3" attempt status
   if [ ! -d "$destination/.git" ]; then
-    git clone --filter=blob:none --no-checkout "$url" "$destination"
+    attempt=1
+    while true; do
+      rm -rf "$destination"
+      if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 clone --filter=blob:none --no-checkout "$url" "$destination"; then break; else status=$?; fi
+      if [ "$attempt" -ge 3 ]; then return "$status"; fi
+      echo "git clone failed (attempt $attempt/3); retrying in $((attempt * 5))s." >&2
+      sleep "$((attempt * 5))"
+      attempt=$((attempt + 1))
+    done
   fi
-  git -C "$destination" fetch --depth=1 origin "$revision"
+  retry_git git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 -C "$destination" fetch --depth=1 origin "$revision"
   git -C "$destination" checkout --detach "$revision"
-  git -C "$destination" submodule update --init --recursive
+  retry_git git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 -C "$destination" submodule update --init --recursive
 }
 
 copy_required_license() {
