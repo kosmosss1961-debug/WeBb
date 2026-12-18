@@ -118,47 +118,54 @@ jobs:
           fi
 
       - name: Build API 19 APK and verify metadata/signature
+        id: apk_build
         working-directory: build/android-release
+        shell: bash
         run: |
-          chmod +x scripts/build-apk.sh
           set +e
-          ./scripts/build-apk.sh > "$RUNNER_TEMP/apk-build.log" 2>&1
-          APK_BUILD_STATUS=$?
-          set -e
-          cat "$RUNNER_TEMP/apk-build.log"
-          if [ "$APK_BUILD_STATUS" -ne 0 ]; then
-            SUMMARY="$(tail -n 40 "$RUNNER_TEMP/apk-build.log" | tr '\n' ' ')"
-            echo "::error title=Gradle APK build failed::$SUMMARY"
-            exit "$APK_BUILD_STATUS"
-          fi
-          APK='app/build/outputs/apk/debug/app-debug.apk'
-          test -s "$APK"
-          "$ANDROID_HOME/build-tools/29.0.3/aapt" dump badging "$APK" | tee "$GITHUB_WORKSPACE/build/apk-badging.txt"
-          grep -F "package: name='com.kitkatvpn.client' versionCode='1' versionName='1.0.0'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
-          grep -F "sdkVersion:'19'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
-          grep -F "targetSdkVersion:'19'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
-          "$ANDROID_HOME/build-tools/29.0.3/apksigner" verify --verbose "$APK"
-          for ABI in armeabi-v7a x86; do
-            for LIB in libhev-socks5-tunnel.so libwg-go.so; do
-              ENTRY="lib/$ABI/$LIB"
-              if ! unzip -l "$APK" "$ENTRY" | grep -F "$ENTRY"; then
-                echo "::error title=APK native library missing::$ENTRY was not packaged"
-                exit 1
-              fi
+          (
+            set -euo pipefail
+            chmod +x scripts/build-apk.sh
+            ./scripts/build-apk.sh
+            APK='app/build/outputs/apk/debug/app-debug.apk'
+            test -s "$APK"
+            "$ANDROID_HOME/build-tools/29.0.3/aapt" dump badging "$APK" | tee "$GITHUB_WORKSPACE/build/apk-badging.txt"
+            grep -F "package: name='com.kitkatvpn.client' versionCode='1' versionName='1.0.0'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
+            grep -F "sdkVersion:'19'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
+            grep -F "targetSdkVersion:'19'" "$GITHUB_WORKSPACE/build/apk-badging.txt"
+            "$ANDROID_HOME/build-tools/29.0.3/apksigner" verify --verbose "$APK"
+            for ABI in armeabi-v7a x86; do
+              for LIB in libhev-socks5-tunnel.so libwg-go.so; do
+                ENTRY="lib/$ABI/$LIB"
+                if ! unzip -l "$APK" "$ENTRY" | grep -F "$ENTRY"; then
+                  echo "::error title=APK native library missing::$ENTRY was not packaged"
+                  exit 1
+                fi
+              done
             done
-          done
-          if unzip -l "$APK" | grep -F 'libxray.so'; then
-            echo "::error title=Unsupported Xray binary packaged::API 19 target must not include libxray.so"
-            exit 1
+            if unzip -l "$APK" | grep -F 'libxray.so'; then
+              echo "::error title=Unsupported Xray binary packaged::API 19 target must not include libxray.so"
+              exit 1
+            fi
+            sha256sum "$APK" | tee "$GITHUB_WORKSPACE/build/SHA256SUMS"
+          ) > "$RUNNER_TEMP/apk-validation.log" 2>&1
+          APK_STATUS=$?
+          set -e
+          cat "$RUNNER_TEMP/apk-validation.log"
+          if [ "$APK_STATUS" -ne 0 ]; then
+            SUMMARY="$(tail -n 50 "$RUNNER_TEMP/apk-validation.log" | tr '\n' ' ')"
+            echo "::error title=APK build or verification failed::$SUMMARY"
+            exit "$APK_STATUS"
           fi
-          sha256sum "$APK" | tee "$GITHUB_WORKSPACE/build/SHA256SUMS"
 
       - name: Smoke-test install and launch on Android 4.4.4 API 19
+        id: api19_smoke
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 19
           target: default
           arch: x86
+          emulator-boot-timeout: 1200
           emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none
           disable-animations: true
           script: |
@@ -172,7 +179,27 @@ jobs:
               exit 1
             fi
 
-      - name: Upload verified APK artifact
+      - name: Record API 19 smoke-test outcome
+        if: always() && steps.apk_build.conclusion == 'success'
+        env:
+          SMOKE_CONCLUSION: ${{ steps.api19_smoke.conclusion }}
+        run: |
+          mkdir -p build
+          case "$SMOKE_CONCLUSION" in
+            success)
+              echo "PASS: API 19 x86 emulator installed the APK and launched MainActivity. This does not verify VPN tunnel connectivity or protocol traffic." > build/api19-smoke-status.txt
+              ;;
+            failure)
+              echo "FAIL: API 19 emulator install/launch smoke test failed. APK metadata/signature checks passed; this does not establish VPN tunnel support." > build/api19-smoke-status.txt
+              ;;
+            *)
+              echo "NOT COMPLETED: APK build and metadata/signature checks passed, but the API 19 emulator smoke test did not complete." > build/api19-smoke-status.txt
+              ;;
+          esac
+          cat build/api19-smoke-status.txt
+
+      - name: Upload APK and smoke-test report
+        if: always() && steps.apk_build.conclusion == 'success'
         uses: actions/upload-artifact@v6
         with:
           name: kitkatvpn-api19-debug-apk
@@ -181,5 +208,6 @@ jobs:
             build/SHA256SUMS
             build/apk-badging.txt
             build/api19-android-runtime.log
-          if-no-files-found: error
+            build/api19-smoke-status.txt
+          if-no-files-found: warn
           retention-days: 30
