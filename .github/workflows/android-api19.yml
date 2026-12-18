@@ -165,9 +165,12 @@ jobs:
           api-level: 19
           target: default
           arch: x86
-          emulator-boot-timeout: 1200
-          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none
+          avd-name: api19-smoke-test
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none -verbose -show-kernel
           disable-animations: true
+          pre-emulator-launch-script: >-
+            mkdir -p "$GITHUB_WORKSPACE/build"; AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"; { echo "Kernel: $(uname -a)"; echo "Runner identity:"; id; echo "KVM device:"; ls -l /dev/kvm || true; echo "Emulator version:"; "$ANDROID_HOME/emulator/emulator" -version || true; echo "Acceleration check:"; "$ANDROID_HOME/emulator/emulator" -accel-check || true; echo "AVD config:"; cat "$AVD_HOME/api19-smoke-test.avd/config.ini" || true; } 2>&1 | tee "$GITHUB_WORKSPACE/build/api19-emulator-preflight.log"
           script: |
             APK="$GITHUB_WORKSPACE/build/android-release/app/build/outputs/apk/debug/app-debug.apk"
             adb install -r "$APK"
@@ -208,6 +211,7 @@ jobs:
             build/SHA256SUMS
             build/apk-badging.txt
             build/api19-android-runtime.log
+            build/api19-emulator-preflight.log
             build/api19-smoke-status.txt
           if-no-files-found: warn
           retention-days: 30
