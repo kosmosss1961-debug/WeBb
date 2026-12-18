@@ -3542,6 +3542,7 @@ if [ "$BUILD_XRAY" = "true" ]; then
     (
       cd "$XRAY_DIR"
       env GOOS=android GOARCH="$GOARCH" GOARM="$GOARM" CGO_ENABLED=1 CC="$ANDROID_CC" \\
+        CGO_CFLAGS=-Wno-unused-command-line-argument \\
         go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -checklinkname=0" \\
           -o "$OUT_DIR/libxray.so" ./main
     )
