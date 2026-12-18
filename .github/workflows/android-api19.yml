@@ -202,7 +202,8 @@ jobs:
           ACCEL_ARGS=()
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             ACCEL_ARGS=(-accel off)
-            echo "KVM unavailable; starting the emulator without hardware acceleration."
+            export ANDROID_I_WANT_MY_TCG=yes
+            echo "KVM unavailable; explicitly enabling the emulator's TCG software CPU emulation."
           else
             echo "KVM is accessible; using the emulator's default acceleration mode."
           fi
@@ -220,7 +221,7 @@ jobs:
           }
           trap cleanup_emulator EXIT
 
-          BOOT_DEADLINE=$((SECONDS + 600))
+          BOOT_DEADLINE=$((SECONDS + 1200))
           BOOTED=0
           while (( SECONDS < BOOT_DEADLINE )); do
             if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
@@ -240,7 +241,7 @@ jobs:
 
           if (( BOOTED == 0 )); then
             {
-              echo "API 19 emulator did not report sys.boot_completed=1 within 600 seconds."
+              echo "API 19 emulator did not report sys.boot_completed=1 within 1200 seconds."
               echo "Emulator PID alive: $(kill -0 "$EMULATOR_PID" 2>/dev/null && echo yes || echo no)"
               echo "ADB devices:"
               adb devices -l || true
