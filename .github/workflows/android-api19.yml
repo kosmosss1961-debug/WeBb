@@ -105,13 +105,31 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
           chmod +x scripts/build-native.sh scripts/build-apk.sh
-          ./scripts/build-native.sh
+          set +e
+          ./scripts/build-native.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          BUILD_STATUS=$?
+          set -e
+          cat "$RUNNER_TEMP/native-build.log"
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            SUMMARY="$(tail -n 40 "$RUNNER_TEMP/native-build.log" | tr '\n' ' ')"
+            echo "::error title=Native engine build failed::$SUMMARY"
+            exit "$BUILD_STATUS"
+          fi
 
       - name: Build API 19 APK and verify metadata/signature
         working-directory: build/android-release
         run: |
           chmod +x scripts/build-apk.sh
-          ./scripts/build-apk.sh
+          set +e
+          ./scripts/build-apk.sh > "$RUNNER_TEMP/apk-build.log" 2>&1
+          APK_BUILD_STATUS=$?
+          set -e
+          cat "$RUNNER_TEMP/apk-build.log"
+          if [ "$APK_BUILD_STATUS" -ne 0 ]; then
+            SUMMARY="$(tail -n 40 "$RUNNER_TEMP/apk-build.log" | tr '\n' ' ')"
+            echo "::error title=Gradle APK build failed::$SUMMARY"
+            exit "$APK_BUILD_STATUS"
+          fi
           APK='app/build/outputs/apk/debug/app-debug.apk'
           test -s "$APK"
           "$ANDROID_HOME/build-tools/29.0.3/aapt" dump badging "$APK" | tee "$GITHUB_WORKSPACE/build/apk-badging.txt"
