@@ -3410,6 +3410,12 @@ if [ "$BUILD_HEV" = "true" ]; then
     fi
   done < <(find "$HEV_DIR" -type f -name Android.mk -print0)
   [ "$PATCHED_HEV_ANDROID_MK" = true ] || { echo "Expected HEV compiler flag was not found in Android.mk files." >&2; exit 2; }
+  # Android NDK API 19 headers do not expose Linux splice(2); use HEV's buffered fallback.
+  TASK_SYSTEM_CONFIG="$HEV_DIR/third-part/hev-task-system/configs.mk"
+  grep -q '^ENABLE_IO_SPLICE_SYSCALL := 1$' "$TASK_SYSTEM_CONFIG" || { echo "Expected HEV I/O splice setting was not found." >&2; exit 2; }
+  sed -i.bak 's/^ENABLE_IO_SPLICE_SYSCALL := 1$/ENABLE_IO_SPLICE_SYSCALL := 0/' "$TASK_SYSTEM_CONFIG"
+  rm -f "$TASK_SYSTEM_CONFIG.bak"
+  grep -q '^ENABLE_IO_SPLICE_SYSCALL := 0$' "$TASK_SYSTEM_CONFIG" || { echo "Could not disable unavailable API 19 splice syscall." >&2; exit 2; }
   for ABI in "\${ABIS[@]}"; do
     echo "  ABI: $ABI"
     (

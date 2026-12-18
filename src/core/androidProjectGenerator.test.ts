@@ -58,6 +58,8 @@ test('generates an API 19 VpnService project reflecting custom config and profil
   assert.ok(nativeBuild.includes('copy_required_license'));
   assert.ok(nativeBuild.includes('find "$HEV_DIR" -type f -name Android.mk -print0'));
   assert.ok(nativeBuild.includes("sed -i.bak 's/-fno-stack-clash-protection//g'"));
+  assert.ok(nativeBuild.includes('TASK_SYSTEM_CONFIG="$HEV_DIR/third-part/hev-task-system/configs.mk"'));
+  assert.ok(nativeBuild.includes("sed -i.bak 's/^ENABLE_IO_SPLICE_SYSCALL := 1$/ENABLE_IO_SPLICE_SYSCALL := 0/'"));
   assert.ok(nativeBuild.includes('copy_go_module_licenses'));
   assert.ok(nativeBuild.includes('libhev-socks5-tunnel.so'));
   assert.ok(nativeBuild.includes('WireGuard Android JNI backend'));
