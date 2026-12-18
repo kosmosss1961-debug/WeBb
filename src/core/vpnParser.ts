@@ -31,12 +31,12 @@ export const PROTOCOL_SUPPORT_MATRIX: ProtocolSupportInfo[] = [
   {
     protocol: 'shadowsocks',
     label: 'Shadowsocks (AEAD / Stream)',
-    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
-    api19Status: 'warning',
-    api19Summary: 'Xray создаёт локальный SOCKS5, HEV передаёт TUN fd через JNI; нужны нативные сборки.',
-    kernelNote: 'В проекте используется Xray outbound и HEV SOCKS5 tunnel с IPv4/IPv6 и UDP relay.',
-    tlsNote: 'Зависит от метода Shadowsocks и версии Xray; системный OpenSSL для шифрования SS не используется.',
-    ramEstimateMb: '20–45 МБ',
+    engineBinary: 'Xray-core не включён для 32-битных API 19 ABI',
+    api19Status: 'error',
+    api19Summary: 'Профиль можно распарсить и экспортировать, но подключение в API 19 сборке не поддерживается: Xray binary отсутствует.',
+    kernelNote: 'Без Xray outbound и HEV data plane трафик Shadowsocks не туннелируется.',
+    tlsNote: 'TLS и шифрование профиля не проверяются исполняемым Xray engine в этой сборке.',
+    ramEstimateMb: '— (engine отсутствует)',
   },
   {
     protocol: 'socks5',
@@ -61,32 +61,32 @@ export const PROTOCOL_SUPPORT_MATRIX: ProtocolSupportInfo[] = [
   {
     protocol: 'vless',
     label: 'VLESS (Xray-core)',
-    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
-    api19Status: 'warning',
-    api19Summary: 'Xray outbound направлен в HEV через локальный SOCKS5; нужны совместимые ARMv7/x86 binaries.',
-    kernelNote: 'Xray server address фиксируется на IP до создания VPN-маршрутов, чтобы исключить самозацикливание.',
-    tlsNote: 'Встроенный стек Go; для проверки сертификатов нужен Mozilla CA bundle и верное системное время.',
-    ramEstimateMb: '38–65 МБ',
+    engineBinary: 'Xray-core не включён для 32-битных API 19 ABI',
+    api19Status: 'error',
+    api19Summary: 'VLESS URI разбирается, но подключение в API 19 сборке отключено: совместимый 32-битный Xray binary не подтверждён.',
+    kernelNote: 'Адрес сервера может быть разобран и экспортирован; маршрутизация туннеля без Xray engine не запускается.',
+    tlsNote: 'TLS/REALITY в этой сборке не тестируются исполняемым Xray engine.',
+    ramEstimateMb: '— (engine отсутствует)',
   },
   {
     protocol: 'trojan',
     label: 'Trojan (Xray-core)',
-    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
-    api19Status: 'warning',
-    api19Summary: 'Нативный Xray + HEV userspace tunnel; результат зависит от доступности и версии обоих engines.',
-    kernelNote: 'HEV получает системный TUN fd; адрес VPN-сервера обходится через физическую сеть.',
-    tlsNote: 'Используется Go TLS, а не TLS 1.2 patch системного Android.',
-    ramEstimateMb: '38–65 МБ',
+    engineBinary: 'Xray-core не включён для 32-битных API 19 ABI',
+    api19Status: 'error',
+    api19Summary: 'Trojan URI разбирается, но подключение в API 19 сборке отключено: Xray binary не включён.',
+    kernelNote: 'Без Xray engine и HEV data plane туннель не запускается.',
+    tlsNote: 'Встроенный Go TLS не задействуется, поскольку Xray engine отсутствует.',
+    ramEstimateMb: '— (engine отсутствует)',
   },
   {
     protocol: 'vmess',
     label: 'VMess (Xray-core)',
-    engineBinary: 'libxray.so + libhev-socks5-tunnel.so',
-    api19Status: 'warning',
-    api19Summary: 'Нативный Xray + HEV; требуется синхронизация часов и собранные binaries для ABI устройства.',
-    kernelNote: 'VMess идёт через локальный SOCKS inbound Xray и HEV TUN adapter.',
-    tlsNote: 'Встроенный Go TLS; сертификаты требуют актуального CA bundle.',
-    ramEstimateMb: '38–65 МБ',
+    engineBinary: 'Xray-core не включён для 32-битных API 19 ABI',
+    api19Status: 'error',
+    api19Summary: 'VMess URI разбирается, но подключение в API 19 сборке отключено: Xray binary не включён.',
+    kernelNote: 'Без Xray engine и HEV TUN adapter туннель не запускается.',
+    tlsNote: 'Go TLS и CA bundle не используются, поскольку Xray engine отсутствует.',
+    ramEstimateMb: '— (engine отсутствует)',
   },
   {
     protocol: 'l2tp_ipsec',
@@ -351,33 +351,35 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
           id: 'ss-2022',
           title: 'Shadowsocks 2022 AEAD',
           severity: 'warning',
-          detail: `Шифр ${profile.cipher} требует современного ядра (shadowsocks-rust / sing-box).`,
-          recommendation: 'На Android 4.4.4 надёжнее использовать aes-256-gcm или chacha20-ietf-poly1305, либо собрать sing-box с GOARM=7.',
+          detail: `Шифр ${profile.cipher} может требовать отдельное современное ядро; API 19 проект не включает ни Xray, ни Shadowsocks 2022 engine.`,
+          recommendation: 'Профиль остаётся только импортированным/экспортируемым; для подключения нужен отдельно интегрированный и проверенный API 19 engine.'
         });
       } else if (
         ['aes-256-gcm', 'aes-128-gcm', 'chacha20-ietf-poly1305', 'aes-256-cfb', 'chacha20'].includes(cipher)
       ) {
         checks.push({
           id: 'ss-cipher-ok',
-          title: 'Шифр полностью совместим',
-          severity: 'ok',
-          detail: `Шифр ${profile.cipher} поддерживается выбранной нативной сборкой Xray-core; формат параметров должен соответствовать поддерживаемому Xray protocol.`,
+          title: 'Метод шифрования распознан, но engine отсутствует',
+          severity: 'warning',
+          detail: `Метод ${profile.cipher} распознан; это не означает runtime-поддержку, поскольку Xray binary не включён в API 19 сборку.`,
+          recommendation: 'Проверка показывает только формат профиля; подключение этим APK недоступно.'
         });
       } else {
         checks.push({
           id: 'ss-cipher-unknown',
           title: 'Нестандартный шифр Shadowsocks',
           severity: 'warning',
-          detail: `Проверьте поддержку метода "${profile.cipher || 'пусто'}" выбранным бинарником sslocal.`,
+          detail: `Метод "${profile.cipher || 'пусто'}" не проверен; в этой API 19 сборке нет исполняемого Shadowsocks/Xray engine.`,
+          recommendation: 'Не считайте импорт профиля подтверждением подключения.'
         });
       }
 
       checks.push({
         id: 'ss-tunnel',
-        title: 'Xray + HEV data plane',
-        severity: 'warning',
-        detail: 'Проект конфигурирует Xray как Shadowsocks outbound и HEV SOCKS5 tunnel для передачи пакетов из TUN; APK должен содержать обе совместимые native libraries.',
-        recommendation: 'Проверьте наличие libxray.so и libhev-socks5-tunnel.so для ABI устройства и протестируйте UDP/IPv6 на реальном Android 4.4.4.',
+        title: 'Shadowsocks не подключается в API 19 сборке',
+        severity: 'error',
+        detail: 'Профиль и конфигурация могут быть разобраны, но Xray binary намеренно не включён для этой 32-битной API 19 цели.',
+        recommendation: 'Используйте профиль только для просмотра/экспорта, пока не появится совместимый Android API 19 engine и его проверка на устройстве.'
       });
       break;
     }
@@ -453,18 +455,18 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
     case 'vmess': {
       checks.push({
         id: 'xray-binary',
-        title: 'Статический бинарник Xray-core',
-        severity: 'warning',
-        detail: 'На Android 4.4.4 Xray собирается как libxray.so (GOOS=android GOARCH=arm GOARM=7) и запускается из nativeLibraryDir.',
-        recommendation: 'Учитывайте расход ОЗУ 38–65 МБ на устройствах с 1 ГБ RAM.',
+        title: 'Xray-core не включён для API 19',
+        severity: 'error',
+        detail: 'Этот проект не содержит исполняемый Xray binary для ABI armeabi-v7a/x86; импорт URI и экспорт JSON не подтверждают поддержку подключения.',
+        recommendation: 'Считайте такой профиль неподдерживаемым для этой сборки, пока совместимый 32-битный Android engine не будет собран и проверен на устройстве.',
       });
 
       checks.push({
         id: 'xray-ca',
         title: 'Истёкший системный CA-бандл KitKat',
         severity: 'warning',
-        detail: 'Корневой сертификат DST Root CA X3 в Android 4.4.4 истёк в 2021 году — Let’s Encrypt не пройдёт проверку системным хранилищем.',
-        recommendation: 'Оставьте включённым параметр "Встроить cacert.pem" в разделе «Сборка APK».',
+        detail: 'Это замечание относится только к внешнему совместимому Xray runtime; текущая API 19 сборка не включает Xray и TLS handshake не выполняет.',
+        recommendation: 'Mozilla CA bundle сам по себе не добавляет поддержку Xray и не подтверждает подключение.'
       });
 
       if ((profile.protocol === 'vless' || profile.protocol === 'vmess') && profile.uuid && !isValidUuid(profile.uuid)) {
@@ -481,7 +483,7 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
           id: 'xray-reality',
           title: 'TLS REALITY',
           severity: 'warning',
-          detail: 'REALITY работает внутри встроенного Go-стека libxray.so (системный OpenSSL не задействуется), но требует свежего ядра Xray.',
+          detail: 'REALITY-параметры обнаружены в профиле; в API 19 APK нет Xray runtime, поэтому REALITY рукопожатие не выполняется.'
         });
       }
 

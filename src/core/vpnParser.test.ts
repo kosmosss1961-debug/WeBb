@@ -5,7 +5,19 @@ import {
   buildShadowsocksUri,
   exportProfileConfig,
   analyzeKitKatCompatibility,
+  PROTOCOL_SUPPORT_MATRIX,
 } from './vpnParser';
+
+test('marks Xray-based protocols as unavailable for API 19 32-bit targets', () => {
+  const xrayProtocols = PROTOCOL_SUPPORT_MATRIX.filter((item) =>
+    ['shadowsocks', 'vless', 'trojan', 'vmess'].includes(item.protocol),
+  );
+  assert.equal(xrayProtocols.length, 4);
+  for (const item of xrayProtocols) {
+    assert.equal(item.api19Status, 'error');
+    assert.match(item.engineBinary, /не включён/);
+  }
+});
 
 test('parses Shadowsocks SIP002 URI accurately', () => {
   const uri = buildShadowsocksUri('aes-256-gcm', 'strongPass123', '198.51.100.10', 8388, 'Home SS');
@@ -18,7 +30,8 @@ test('parses Shadowsocks SIP002 URI accurately', () => {
   assert.equal(res.profile.cipher, 'aes-256-gcm');
   assert.equal(res.profile.password, 'strongPass123');
   assert.equal(res.profile.name, 'Home SS');
-  assert.ok(res.checks.some((c) => c.severity === 'ok' && c.id === 'ss-cipher-ok'));
+  assert.ok(res.checks.some((c) => c.severity === 'warning' && c.id === 'ss-cipher-ok'));
+  assert.ok(res.checks.some((c) => c.severity === 'error' && c.id === 'ss-tunnel'));
 });
 
 test('parses OpenVPN config and flags the missing Android adapter on API 19', () => {
@@ -66,7 +79,7 @@ Endpoint = 198.51.100.20:51820`;
   assert.equal(res.checks.some((c) => c.severity === 'error'), false);
 });
 
-test('parses VLESS URI and exports valid Xray JSON', () => {
+test('parses VLESS URI, flags the unavailable API 19 runtime, and exports JSON', () => {
   const uri =
     'vless://11111111-2222-4333-8444-555555555555@vpn.example.org:443?encryption=none&security=tls&sni=vpn.example.org&type=ws&path=%2Fws#KitKat-VLESS';
   const res = parseVpnInput(uri);
@@ -76,6 +89,7 @@ test('parses VLESS URI and exports valid Xray JSON', () => {
   assert.equal(res.profile.transport, 'ws');
   assert.equal(res.profile.wsPath, '/ws');
   assert.equal(res.profile.sni, 'vpn.example.org');
+  assert.ok(res.checks.some((c) => c.id === 'xray-binary' && c.severity === 'error'));
 
   const exported = exportProfileConfig(res.profile);
   assert.equal(exported.extension, 'json');

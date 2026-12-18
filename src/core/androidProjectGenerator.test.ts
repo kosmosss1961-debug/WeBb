@@ -28,6 +28,7 @@ test('generates an API 19 VpnService project reflecting custom config and profil
     packageName: 'org.custom.kvpn',
     targetAbi: 'x86' as const,
     enableBootAutoStart: true,
+    includeProtocols: { ...DEFAULT_BUILD_CONFIG.includeProtocols, xray: true },
     defaultDnsPrimary: '9.9.9.9',
     defaultMtu: 1360,
   };
@@ -53,6 +54,9 @@ test('generates an API 19 VpnService project reflecting custom config and profil
   assert.ok(apkBuild.includes('ANDROID_HOME:-${ANDROID_SDK_ROOT:-}'));
   assert.ok(apkBuild.includes('--no-daemon assembleDebug'));
 
+  const appGradle = byPath.get('app/build.gradle')!;
+  assert.ok(appGradle.includes('buildConfigField "boolean", "INCLUDE_XRAY", "false"'));
+
   const nativeBuild = byPath.get('scripts/build-native.sh')!;
   assert.ok(nativeBuild.includes('HEV_REV=f07a24852ef48b90173d2621633e798db0365e75'));
   assert.ok(nativeBuild.includes('copy_required_license'));
@@ -65,12 +69,12 @@ test('generates an API 19 VpnService project reflecting custom config and profil
   assert.ok(nativeBuild.includes('copy_go_module_licenses'));
   assert.ok(nativeBuild.includes('libhev-socks5-tunnel.so'));
   assert.ok(nativeBuild.includes('WireGuard Android JNI backend'));
-  assert.ok(nativeBuild.includes('Go 1.27+'));
-  assert.ok(nativeBuild.includes('CGO_ENABLED=1 CC="$ANDROID_CC"'));
-  assert.ok(nativeBuild.includes('CGO_CFLAGS=-Wno-unused-command-line-argument'));
-  assert.ok(nativeBuild.includes('-checklinkname=0'));
   assert.ok(nativeBuild.includes('TARGET_ABI="x86"'));
+  assert.ok(nativeBuild.includes('Xray-core is not bundled: no validated Android API 19 32-bit build target'));
+  assert.equal(nativeBuild.includes('github.com/XTLS/Xray-core.git'), false);
   assert.equal(nativeBuild.includes('badvpn'), false);
+  const generatedReadme = byPath.get('README.md')!;
+  assert.ok(generatedReadme.includes('Эти профили не подключаются в API 19 сборке.'));
 
   const wireGuardNative = byPath.get('app/src/main/java/org/custom/kvpn/net/WireGuardNative.java')!;
   assert.ok(wireGuardNative.includes('System.loadLibrary("wg-go")'));

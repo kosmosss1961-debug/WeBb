@@ -21,7 +21,7 @@ export const DEFAULT_BUILD_CONFIG: AndroidBuildConfig = {
     openvpn: false,
     tun2socks: true,
     wireguard: true,
-    xray: true,
+    xray: false,
   },
 };
 
@@ -76,6 +76,9 @@ export function generateAndroidProject(
   // silently raise minSdk above API 19 or set a target that cannot run on KitKat.
   const minSdkVersion = 19;
   const targetSdkVersion = config.targetSdkVersion === 28 ? 28 : 19;
+  // Xray's published Android build targets do not cover this project's 32-bit API 19 ABIs.
+  // Force it off even for stale or hand-authored configs; parsing a profile is not runtime support.
+  const includeProtocols = { ...config.includeProtocols, xray: false };
   const files: GeneratedFile[] = [];
 
   // 1. Gradle & project config
@@ -174,7 +177,7 @@ android {
         buildConfigField "boolean", "INCLUDE_OPENVPN", "${config.includeProtocols.openvpn}"
         buildConfigField "boolean", "INCLUDE_TUN2SOCKS", "${config.includeProtocols.tun2socks}"
         buildConfigField "boolean", "INCLUDE_WIREGUARD", "${config.includeProtocols.wireguard}"
-        buildConfigField "boolean", "INCLUDE_XRAY", "${config.includeProtocols.xray}"
+        buildConfigField "boolean", "INCLUDE_XRAY", "${includeProtocols.xray}"
     }
 
     // Java 1.7 гарантирует запуск на Dalvik (Android 4.4.4) без ошибок NoSuchMethodError
@@ -3259,20 +3262,18 @@ public class BootReceiver extends BroadcastReceiver {
     path: 'scripts/build-native.sh',
     category: 'scripts',
     language: 'bash',
-    description: 'Сборка HEV JNI, wireguard-go Android JNI и Xray для API 19 и выбранных 32-битных ABI. OpenVPN adapter не подменяется фиктивным бинарником.',
+    description: 'Сборка HEV и WireGuard JNI для API 19; Xray не включается для неподтверждённых 32-битных ABI. OpenVPN adapter не подменяется фиктивным бинарником.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
 # Reproducible upstream revisions whose Android/JNI interfaces are reflected in the Java templates.
 HEV_REV=f07a24852ef48b90173d2621633e798db0365e75
 WIREGUARD_ANDROID_REV=e7b3a3c118836e112620b1302a8ba1873ad4daac
-XRAY_REV=8822721443495f2e03a5eb468924d522b87d6b7d
 API=19
 PACKAGE_NAME="${pkg}"
 TARGET_ABI="${config.targetAbi}"
 BUILD_HEV="${config.includeProtocols.tun2socks}"
 BUILD_WIREGUARD="${config.includeProtocols.wireguard}"
-BUILD_XRAY="${config.includeProtocols.xray}"
 BUNDLE_MOZILLA_CA="${config.bundleMozillaCa}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 JNI_ROOT="$ROOT_DIR/app/src/main/jniLibs"
@@ -3385,7 +3386,6 @@ if [ "$NEED_NDK" = "true" ]; then
 fi
 
 if [ "$BUILD_WIREGUARD" = "true" ]; then require_go 1.24.3; fi
-if [ "$BUILD_XRAY" = "true" ]; then require_go 1.27; fi
 
 if [ "$BUNDLE_MOZILLA_CA" = "true" ]; then
   command -v curl >/dev/null 2>&1 || { echo "curl is required to download cacert.pem." >&2; exit 2; }
@@ -3528,31 +3528,7 @@ else
   echo "[3/4] WireGuard userspace disabled."
 fi
 
-if [ "$BUILD_XRAY" = "true" ]; then
-  echo "[4/4] Building Xray-core for Android (Go 1.27+)..."
-  XRAY_DIR="$BUILD_TMP/Xray-core"
-  fetch_revision https://github.com/XTLS/Xray-core.git "$XRAY_DIR" "$XRAY_REV"
-  copy_required_license "$XRAY_DIR/LICENSE" "Xray-MPL-2.0.txt"
-  for ABI in "\${ABIS[@]}"; do
-    echo "  ABI: $ABI"
-    if [ "$ABI" = "armeabi-v7a" ]; then GOARCH=arm; GOARM=7; else GOARCH=386; GOARM=; fi
-    JNI_DIR="$JNI_ROOT/$ABI"
-    OUT_DIR="$BUILD_TMP/xray-$ABI"
-    mkdir -p "$JNI_DIR" "$OUT_DIR"
-    (
-      cd "$XRAY_DIR"
-      env GOOS=android GOARCH="$GOARCH" GOARM="$GOARM" CGO_ENABLED=1 CC="$ANDROID_CC" \\
-        CGO_CFLAGS=-Wno-unused-command-line-argument \\
-        go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -checklinkname=0" \\
-          -o "$OUT_DIR/libxray.so" ./main
-    )
-    cp "$OUT_DIR/libxray.so" "$JNI_DIR/libxray.so"
-    chmod 755 "$JNI_DIR/libxray.so"
-  done
-  copy_go_module_licenses "$XRAY_DIR" "xray"
-else
-  echo "[4/4] Xray-core disabled."
-fi
+echo "[4/4] Xray-core is not bundled: no validated Android API 19 32-bit build target."
 
 if [ "${config.includeProtocols.openvpn}" = "true" ]; then
   echo "NOTICE: No OpenVPN Android TUN/protect JNI adapter is built by this script; libovpn.so must not be treated as supported until that adapter is supplied."
@@ -3561,7 +3537,7 @@ fi
   echo "Native components and pinned source revisions:"
   if [ "$BUILD_HEV" = "true" ]; then echo "HEV SOCKS5 tunnel: https://github.com/heiher/hev-socks5-tunnel/tree/\${HEV_REV} (MIT)"; fi
   if [ "$BUILD_WIREGUARD" = "true" ]; then echo "WireGuard Android JNI: https://github.com/WireGuard/wireguard-android/tree/\${WIREGUARD_ANDROID_REV} (Apache-2.0; Go module licenses are copied alongside)"; fi
-  if [ "$BUILD_XRAY" = "true" ]; then echo "Xray-core: https://github.com/XTLS/Xray-core/tree/\${XRAY_REV} (MPL-2.0; source is available at this pinned revision)"; fi
+  echo "Xray-core is not bundled for Android API 19's 32-bit ABIs; the app reports Xray profiles as unavailable."
   echo "License texts are included in this directory and app/src/main/assets/third-party-licenses inside the APK."
 } > "$LICENSES_DIR/README.txt"
 echo "Native build outputs:"
@@ -3623,8 +3599,7 @@ fi
 | Протокол | Путь в проекте | Ограничение |
 | --- | --- | --- |
 | SOCKS5 | HEV SOCKS5 tunnel через JNI, класс hev.htproxy.TProxyService | Нужны успешная native-сборка и тест на устройстве API 19. |
-| Shadowsocks | Xray outbound → локальный SOCKS → HEV | Нужны Xray и HEV binaries; совместимость методов/транспорта не подтверждена устройством. |
-| VLESS / Trojan / VMess | Xray outbound → локальный SOCKS → HEV | Нужны Xray и HEV binaries; отдельные функции и варианты транспорта могут не поддерживаться текущим генератором конфигурации. |
+| Shadowsocks / VLESS / Trojan / VMess | Парсер профилей есть; Xray binary для API 19 не включён | Эти профили не подключаются в API 19 сборке. Текущие upstream build-примеры Xray для Android ориентированы на 64-битные ABI; 32-битные armeabi-v7a/x86 здесь не подтверждены. |
 | WireGuard | wireguard-go Android JNI, передача TUN fd и protect() UDP sockets | Требуются совместимые NDK/Go native builds и проверка трафика на API 19; одной компиляции недостаточно. |
 | OpenVPN | Не реализован | Нет Android adapter, передающего TUN fd и защищающего сокеты; попытка подключения завершается ошибкой. |
 | L2TP/IPsec PSK | Переход в системные настройки Android | Профиль надо создать и подключить вручную; приложение не управляет системным racoon/mtpd. |
@@ -3636,8 +3611,8 @@ Android 4.4.4 не предоставляет стороннему прилож�
 Нужны Git, curl, Android NDK с поддержкой API 19 и Go:
 
 - WireGuard Android JNI: Go 1.24.3 или новее.
-- Xray-core на закреплённой ревизии: Go 1.27 или новее.
 - HEV собирается через ndk-build для выбранных 32-битных ABI.
+- Xray-core не собирается и не включается: для API 19 доступны только 32-битные ABI, а опубликованные upstream-примеры сборки Xray для Android не подтверждают эти target ABI. Поддержка может быть заявлена только после появления и проверки совместимого бинарного файла.
 
 Сценарий закрепляет конкретные upstream revisions, помещает библиотеки в app/src/main/jniLibs, сохраняет лицензионные тексты в app/src/main/assets/third-party-licenses и скачивает Mozilla CA bundle, если эта опция включена:
 
@@ -3647,7 +3622,7 @@ chmod +x scripts/build-native.sh scripts/build-apk.sh
 ./scripts/build-native.sh
 ~~~
 
-Используются HEV f07a24852ef48b90173d2621633e798db0365e75, WireGuard Android e7b3a3c118836e112620b1302a8ba1873ad4daac и Xray-core 8822721443495f2e03a5eb468924d522b87d6b7d. Исходный код доступен по ссылкам в сгенерируемом файле third-party-licenses/README.txt.
+Используются HEV f07a24852ef48b90173d2621633e798db0365e75 и WireGuard Android e7b3a3c118836e112620b1302a8ba1873ad4daac. Xray-core не включается в API 19 сборку, а OpenVPN Android adapter отсутствует. Лицензионные тексты собранных компонентов находятся в third-party-licenses/README.txt.
 
 Сборка OpenVPN намеренно не подменяется произвольным CLI-файлом: для неё нужен отдельный Android TUN/protect adapter. Включение пункта OpenVPN в настройках не добавляет такой adapter.
 

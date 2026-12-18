@@ -34,6 +34,7 @@ export function loadBuildConfig(): AndroidBuildConfig {
       includeProtocols: {
         ...DEFAULT_BUILD_CONFIG.includeProtocols,
         ...(parsed.includeProtocols || {}),
+        xray: false,
       },
     };
   } catch {

@@ -318,7 +318,7 @@ export function BuildSettingsView({
                   ['openvpn', 'OpenVPN adapter (not included)'],
                   ['tun2socks', 'HEV SOCKS5 tunnel (libhev-socks5-tunnel.so)'],
                   ['wireguard', 'WireGuard Android JNI (libwg-go.so)'],
-                  ['xray', 'Xray-core (Go 1.27+, libxray.so)'],
+                  ['xray', 'Xray-core (не входит в сборку API 19 / 32-bit)'],
                 ] as const
               ).map(([key, label]) => (
                 <label key={key} className="flex cursor-pointer items-center gap-2">
@@ -326,7 +326,7 @@ export function BuildSettingsView({
                     type="checkbox"
                     checked={config.includeProtocols[key]}
                     onChange={() => toggleProtocol(key)}
-                    disabled={key === 'openvpn'}
+                    disabled={key === 'openvpn' || key === 'xray'}
                     className="h-4 w-4 accent-[#2F7CF6] disabled:opacity-40"
                   />
                   <span className="text-xs font-medium text-[#E5E7EB]">{label}</span>
@@ -334,7 +334,7 @@ export function BuildSettingsView({
               ))}
             </div>
             <p className="mt-3 text-xs leading-relaxed text-[#8B93A4]">
-              OpenVPN пока не имеет Android TUN/protect adapter и не подключается. L2TP/IPsec открывает системные настройки, где профиль создаётся вручную. WireGuard и Xray требуют native build и проверки на целевом устройстве.
+              OpenVPN не имеет Android TUN/protect adapter и не подключается. Xray-core выключен: сборка API 19 использует только 32-битные ABI, для которых upstream Xray не подтверждает Android target; импорт профиля не означает поддержку подключения. WireGuard требует native build и проверки на целевом устройстве. L2TP/IPsec настраивается вручную в системных настройках.
             </p>
           </div>
         </section>
