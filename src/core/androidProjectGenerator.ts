@@ -3400,6 +3400,10 @@ if [ "$BUILD_HEV" = "true" ]; then
   HEV_DIR="$BUILD_TMP/hev-socks5-tunnel"
   fetch_revision https://github.com/heiher/hev-socks5-tunnel.git "$HEV_DIR" "$HEV_REV"
   copy_required_license "$HEV_DIR/LICENSE" "HEV-MIT.txt"
+  # NDK r21e's Clang rejects this unsupported flag; disabling stack-clash probes is already its default.
+  grep -q -- '-fno-stack-clash-protection' "$HEV_DIR/Android.mk" || { echo "Expected HEV compiler flag was not found." >&2; exit 2; }
+  sed -i.bak 's/-fno-stack-clash-protection//g' "$HEV_DIR/Android.mk"
+  rm -f "$HEV_DIR/Android.mk.bak"
   for ABI in "\${ABIS[@]}"; do
     echo "  ABI: $ABI"
     (

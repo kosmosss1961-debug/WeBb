@@ -56,6 +56,7 @@ test('generates an API 19 VpnService project reflecting custom config and profil
   const nativeBuild = byPath.get('scripts/build-native.sh')!;
   assert.ok(nativeBuild.includes('HEV_REV=f07a24852ef48b90173d2621633e798db0365e75'));
   assert.ok(nativeBuild.includes('copy_required_license'));
+  assert.ok(nativeBuild.includes("sed -i.bak 's/-fno-stack-clash-protection//g'"));
   assert.ok(nativeBuild.includes('copy_go_module_licenses'));
   assert.ok(nativeBuild.includes('libhev-socks5-tunnel.so'));
   assert.ok(nativeBuild.includes('WireGuard Android JNI backend'));
