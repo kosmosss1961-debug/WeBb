@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useDeferredValue, useMemo, useState } from 'react';
 import { Check, Copy, Download } from 'lucide-react';
 import type { VpnProfile } from '../core/types';
 import {
@@ -10,7 +10,10 @@ import {
   parseVpnInput,
 } from '../core/vpnParser';
 import { downloadTextFile } from '../utils/download';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { SeverityLabel } from './SeverityLabel';
+
+const MAX_CONFIG_CHARS = 2 * 1024 * 1024;
 
 interface CompatibilityViewProps {
   profiles: VpnProfile[];
@@ -25,7 +28,10 @@ export function CompatibilityView({
 }: CompatibilityViewProps) {
   const [mode, setMode] = useState<'saved' | 'paste'>(profiles.length > 0 ? 'saved' : 'paste');
   const [adhocInput, setAdhocInput] = useState(SAMPLE_CONFIGS[0].raw);
+  const [inputError, setInputError] = useState<string | null>(null);
+  const deferredAdhocInput = useDeferredValue(adhocInput);
   const [copiedExport, setCopiedExport] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const activeSaved = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || profiles[0] || null,
@@ -40,17 +46,26 @@ export function CompatibilityView({
         checks: analyzeKitKatCompatibility(activeSaved),
       };
     }
-    return parseVpnInput(adhocInput, 'Проверка');
-  }, [mode, activeSaved, adhocInput]);
+    if (mode === 'paste' && inputError) {
+      return { profile: null, error: inputError, checks: [] };
+    }
+    return parseVpnInput(deferredAdhocInput, 'Проверка');
+  }, [mode, activeSaved, deferredAdhocInput, inputError]);
 
   const exported = useMemo(
     () => (auditResult.profile ? exportProfileConfig(auditResult.profile) : null),
     [auditResult.profile],
   );
 
-  function handleCopyExport() {
+  async function handleCopyExport() {
     if (!exported) return;
-    navigator.clipboard?.writeText(exported.content);
+    const didCopy = await copyTextToClipboard(exported.content);
+    if (!didCopy) {
+      setCopiedExport(false);
+      setCopyError('Не удалось скопировать конфигурацию. Скачайте её или выделите текст вручную.');
+      return;
+    }
+    setCopyError(null);
     setCopiedExport(true);
     window.setTimeout(() => setCopiedExport(false), 1500);
   }
@@ -117,6 +132,12 @@ export function CompatibilityView({
           )}
         </div>
 
+        {copyError && (
+          <p role="alert" className="mt-3 rounded-lg border border-[#7F1D1D] bg-[#2B1215] px-3 py-2 text-xs text-[#FCA5A5]">
+            {copyError}
+          </p>
+        )}
+
         {mode === 'paste' && (
           <div className="mt-4 space-y-2">
             <label htmlFor="adhoc-config" className="block text-xs font-medium text-[#CBD5E1]">
@@ -125,8 +146,17 @@ export function CompatibilityView({
             <textarea
               id="adhoc-config"
               rows={5}
+              maxLength={MAX_CONFIG_CHARS}
               value={adhocInput}
-              onChange={(e) => setAdhocInput(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (next.length > MAX_CONFIG_CHARS) {
+                  setInputError('Конфигурация слишком большая. Максимальный размер — 2 МБ.');
+                  return;
+                }
+                setInputError(null);
+                setAdhocInput(next);
+              }}
               className="w-full rounded-xl border border-[#2A2F3B] bg-[#0E1015] px-3.5 py-2.5 font-mono text-xs leading-relaxed text-[#E5E7EB] focus:border-[#2F7CF6] focus:outline-none"
             />
             <div className="flex flex-wrap gap-3 text-xs">
@@ -134,7 +164,10 @@ export function CompatibilityView({
                 <button
                   key={s.id}
                   type="button"
-                  onClick={() => setAdhocInput(s.raw)}
+                  onClick={() => {
+                    setInputError(null);
+                    setAdhocInput(s.raw);
+                  }}
                   className="font-medium text-[#60A5FA] hover:underline whitespace-nowrap"
                 >
                   {s.label}

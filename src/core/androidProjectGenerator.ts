@@ -25,18 +25,75 @@ export const DEFAULT_BUILD_CONFIG: AndroidBuildConfig = {
   },
 };
 
+const JAVA_KEYWORDS = new Set([
+  'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class',
+  'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'final',
+  'finally', 'float', 'for', 'goto', 'if', 'implements', 'import', 'instanceof', 'int',
+  'interface', 'long', 'native', 'new', 'package', 'private', 'protected', 'public',
+  'return', 'short', 'static', 'strictfp', 'super', 'switch', 'synchronized', 'this',
+  'throw', 'throws', 'transient', 'try', 'void', 'volatile', 'while', 'true', 'false', 'null',
+]);
+
 export function validatePackageName(pkg: string): string | null {
+  if (typeof pkg !== 'string') {
+    return 'Имя пакета должно быть в формате Java, например com.example.kitkatvpn.';
+  }
   const trimmed = pkg.trim();
-  if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(trimmed)) {
+  if (trimmed.length > 255 || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(trimmed)) {
     return 'Имя пакета должно быть в формате Java, например com.example.kitkatvpn (строчные латинские буквы, цифры, точка).';
+  }
+  if (trimmed.split('.').some((part) => JAVA_KEYWORDS.has(part))) {
+    return 'Компоненты имени пакета не должны совпадать с зарезервированными словами Java.';
   }
   return null;
 }
 
 export function validateIpv4(ip: string): boolean {
+  if (typeof ip !== 'string') return false;
   const parts = ip.trim().split('.');
   if (parts.length !== 4) return false;
-  return parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+  return parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+export function validateBuildConfig(config: AndroidBuildConfig): string[] {
+  const errors: string[] = [];
+  if (
+    typeof config.appName !== 'string' ||
+    !config.appName.trim() ||
+    config.appName.length > 80 ||
+    /[\r\n\u0000-\u001f\u007f]/.test(config.appName)
+  ) {
+    errors.push('Название приложения должно занимать 1–80 символов без управляющих знаков и переносов строк.');
+  }
+  const packageError = validatePackageName(config.packageName);
+  if (packageError) errors.push(packageError);
+  if (
+    typeof config.versionName !== 'string' ||
+    !config.versionName.trim() ||
+    config.versionName.length > 64 ||
+    /[\u0000-\u001f\u007f]/.test(config.versionName)
+  ) {
+    errors.push('Версия приложения должна занимать 1–64 символа без управляющих знаков и переносов строк.');
+  }
+  if (!Number.isInteger(config.versionCode) || config.versionCode < 1 || config.versionCode > 2_100_000_000) {
+    errors.push('Код версии должен быть целым числом от 1 до 2100000000.');
+  }
+  if (!validateIpv4(config.defaultDnsPrimary)) {
+    errors.push('Основной DNS должен быть корректным IPv4-адресом.');
+  }
+  if (!validateIpv4(config.defaultDnsSecondary)) {
+    errors.push('Резервный DNS должен быть корректным IPv4-адресом.');
+  }
+  if (!Number.isInteger(config.defaultMtu) || config.defaultMtu < 576 || config.defaultMtu > 1500) {
+    errors.push('MTU должен быть целым числом от 576 до 1500 байт.');
+  }
+  if (!['armeabi-v7a', 'x86', 'both'].includes(config.targetAbi)) {
+    errors.push('Выберите поддерживаемую архитектуру ABI.');
+  }
+  if (config.targetSdkVersion !== 19 && config.targetSdkVersion !== 28) {
+    errors.push('Выберите targetSdkVersion 19 или 28.');
+  }
+  return errors;
 }
 
 function escapeXml(str: string): string {
@@ -49,7 +106,12 @@ function escapeXml(str: string): string {
 }
 
 function escapeJavaString(str: string): string {
-  return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
+  return str
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
 }
 
 function escapeGroovyString(str: string): string {
@@ -57,7 +119,9 @@ function escapeGroovyString(str: string): string {
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
     .replace(/\$/g, '\\$')
-    .replace(/\r?\n/g, '\\n');
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
 }
 
 function getAbiFiltersGroovy(abi: AndroidBuildConfig['targetAbi']): string {
@@ -76,6 +140,7 @@ export function generateAndroidProject(
   // silently raise minSdk above API 19 or set a target that cannot run on KitKat.
   const minSdkVersion = 19;
   const targetSdkVersion = config.targetSdkVersion === 28 ? 28 : 19;
+  const compileSdkVersion = 29;
   // Xray's published Android build targets do not cover this project's 32-bit API 19 ABIs.
   // Force it off even for stale or hand-authored configs; parsing a profile is not runtime support.
   const includeProtocols = { ...config.includeProtocols, xray: false };
@@ -153,7 +218,7 @@ zipStorePath=wrapper/dists
     content: `apply plugin: 'com.android.application'
 
 android {
-    compileSdkVersion ${config.compileSdkVersion}
+    compileSdkVersion ${compileSdkVersion}
 
     defaultConfig {
         applicationId "${pkg}"
@@ -1388,7 +1453,8 @@ public class TunnelEngine {
             ParcelFileDescriptor tunFd,
             String tunIp,
             String dnsPrimary,
-            String remoteAddress
+            String remoteAddress,
+            int mtu
     ) throws Exception {
         stop();
 
@@ -1399,7 +1465,7 @@ public class TunnelEngine {
             return startWireGuardUserspace(profile, tunFd, remoteAddress);
         }
         if (VpnProfile.PROTO_SOCKS5.equals(profile.protocol)) {
-            return startTun2Socks(tunFd, profile, remoteAddress, profile.port, true, tunIp, dnsPrimary);
+            return startTun2Socks(tunFd, profile, remoteAddress, profile.port, true, tunIp, dnsPrimary, mtu);
         }
         if (VpnProfile.PROTO_SHADOWSOCKS.equals(profile.protocol)
                 || VpnProfile.PROTO_VLESS.equals(profile.protocol)
@@ -1410,7 +1476,7 @@ public class TunnelEngine {
                 LogStore.append(context, "XRAY", "Локальный SOCKS-inbound не открыл порт " + LOCAL_SOCKS_PORT + ".");
                 return false;
             }
-            return startTun2Socks(tunFd, profile, "127.0.0.1", LOCAL_SOCKS_PORT, false, tunIp, dnsPrimary);
+            return startTun2Socks(tunFd, profile, "127.0.0.1", LOCAL_SOCKS_PORT, false, tunIp, dnsPrimary, mtu);
         }
         throw new IllegalArgumentException("Протокол не поддерживается встроенным движком: " + profile.protocol);
     }
@@ -1579,7 +1645,8 @@ public class TunnelEngine {
             int socksPort,
             boolean useProfileCredentials,
             String tunIp,
-            String dnsPrimary
+            String dnsPrimary,
+            int mtu
     ) throws Exception {
         if (!BuildConfig.INCLUDE_TUN2SOCKS) {
             LogStore.append(context, "TUN2SOCKS", "HEV SOCKS5 tunnel отключён в параметрах сборки.");
@@ -1593,7 +1660,7 @@ public class TunnelEngine {
         StringBuilder yaml = new StringBuilder();
         yaml.append("tunnel:\\n")
                 .append("  name: tun0\\n")
-                .append("  mtu: ").append(BuildConfig.DEFAULT_MTU).append("\\n")
+                .append("  mtu: ").append(mtu).append("\\n")
                 .append("  ipv4: ").append(tunIp).append("\\n")
                 .append("  ipv6: 'fd00::2'\\n")
                 .append("  icmp: 'off'\\n")
@@ -1838,6 +1905,9 @@ import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 public class UniversalVpnService extends VpnService {
     public static final String ACTION_CONNECT = "${pkg}.CONNECT";
@@ -1858,9 +1928,12 @@ public class UniversalVpnService extends VpnService {
     private TunnelEngine tunnelEngine;
     private PowerManager.WakeLock wakeLock;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private int reconnectAttempt = 0;
-    private String lastProfileId;
-    private boolean userStopped = false;
+    private final ExecutorService lifecycleExecutor = Executors.newSingleThreadExecutor();
+    private volatile Runnable pendingReconnect;
+    private volatile int connectionGeneration = 0;
+    private volatile int reconnectAttempt = 0;
+    private volatile String lastProfileId;
+    private volatile boolean userStopped = false;
 
     public static int getState() {
         return currentState;
@@ -1881,70 +1954,138 @@ public class UniversalVpnService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getAction() : ACTION_DISCONNECT;
+        if (intent == null) {
+            userStopped = false;
+            lastProfileId = null;
+            startTunnelAsync(null, true, startId);
+            return START_STICKY;
+        }
+
+        String action = intent.getAction();
         if (ACTION_DISCONNECT.equals(action)) {
             userStopped = true;
-            stopTunnel();
-            stopSelf();
+            connectionGeneration++;
+            cancelPendingReconnect();
+            enqueueDisconnect(startId);
             return START_NOT_STICKY;
         }
         if (ACTION_CONNECT.equals(action)) {
             userStopped = false;
             lastProfileId = intent.getStringExtra(EXTRA_PROFILE_ID);
-            startTunnelAsync(lastProfileId);
+            reconnectAttempt = 0;
+            startTunnelAsync(lastProfileId, false, startId);
             return START_STICKY;
         }
         return START_NOT_STICKY;
     }
 
-    private void startTunnelAsync(final String profileId) {
+    private void startTunnelAsync(final String profileId, final boolean restoreActiveProfile, final int startId) {
+        cancelPendingReconnect();
+        final int generation = ++connectionGeneration;
+        startForeground(NOTIFICATION_ID, buildNotification("Подключение..."));
         updateState(STATE_CONNECTING, "");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                connectInternal(profileId);
+        try {
+            lifecycleExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isCurrentConnection(generation)) return;
+                    stopTunnelResources(false);
+                    if (!isCurrentConnection(generation)) return;
+                    updateState(STATE_CONNECTING, "");
+
+                    String requestedProfileId = profileId;
+                    if (restoreActiveProfile) {
+                        try {
+                            requestedProfileId = new ProfileRepository(UniversalVpnService.this).getActiveProfileId();
+                        } catch (Exception error) {
+                            failConnection(generation, "", "Не удалось восстановить VPN-профиль: " + error.getMessage(), false);
+                            stopSelfResult(startId);
+                            return;
+                        }
+                        if (requestedProfileId == null || requestedProfileId.trim().length() == 0) {
+                            failConnection(generation, "", "После перезапуска не найден активный VPN-профиль.", false);
+                            stopSelfResult(startId);
+                            return;
+                        }
+                        lastProfileId = requestedProfileId;
+                    }
+
+                    if (!isCurrentConnection(generation)) {
+                        stopTunnelResources(userStopped);
+                        return;
+                    }
+                    connectInternal(requestedProfileId, generation);
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            LogStore.append(this, "VPN", "Очередь запуска туннеля уже остановлена: " + error.getMessage());
+            if (isCurrentConnection(generation)) {
+                stopTunnelResources(true);
+                updateState(STATE_ERROR, "");
             }
-        }, "vpn-connect").start();
+        }
     }
 
-    private void connectInternal(String profileId) {
-        ProfileRepository repo = new ProfileRepository(this);
-        VpnProfile profile = repo.getById(profileId);
-        if (profile == null) {
-            LogStore.append(this, "VPN", "Профиль не найден: " + profileId);
-            updateState(STATE_ERROR, "");
-            return;
-        }
-        activeProfileName = profile.name;
-        if (profile.server == null || profile.server.trim().length() == 0) {
-            LogStore.append(this, "VPN", "В профиле не указан адрес сервера.");
-            updateState(STATE_ERROR, profile.name);
-            return;
-        }
-        if (profile.port < 1 || profile.port > 65535) {
-            LogStore.append(this, "VPN", "Порт сервера вне диапазона 1–65535: " + profile.port);
-            updateState(STATE_ERROR, profile.name);
-            return;
-        }
-        LogStore.append(this, "VPN", "Подключение к " + profile.name + " (" + profile.protocol + " " + profile.server + ":" + profile.port + ")");
+    private boolean isCurrentConnection(int generation) {
+        return !userStopped && generation == connectionGeneration;
+    }
 
+    private void enqueueDisconnect(final int startId) {
         try {
+            lifecycleExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    stopTunnel();
+                    stopSelfResult(startId);
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            stopTunnel();
+            stopSelfResult(startId);
+        }
+    }
+
+    private void connectInternal(String profileId, int generation) {
+        VpnProfile profile = null;
+        try {
+            if (!isCurrentConnection(generation)) return;
+
+            ProfileRepository repo = new ProfileRepository(this);
+            profile = repo.getById(profileId);
+            if (profile == null) {
+                failConnection(generation, "", "Профиль не найден: " + profileId, false);
+                return;
+            }
+            activeProfileName = profile.name;
+            if (profile.server == null || profile.server.trim().length() == 0) {
+                failConnection(generation, profile.name, "В профиле не указан адрес сервера.", false);
+                return;
+            }
+            if (profile.port < 1 || profile.port > 65535) {
+                failConnection(generation, profile.name, "Порт сервера вне диапазона 1–65535: " + profile.port, false);
+                return;
+            }
+            LogStore.append(this, "VPN", "Подключение к " + profile.name + " (" + profile.protocol + " " + profile.server + ":" + profile.port + ")");
+
             InetAddress[] resolvedEndpoints = InetAddress.getAllByName(profile.server);
             if (resolvedEndpoints == null || resolvedEndpoints.length == 0) {
                 throw new IllegalArgumentException("Не удалось разрешить адрес VPN-сервера: " + profile.server);
             }
-            List<InetAddress> endpointAddresses = new ArrayList<InetAddress>();
+            if (!isCurrentConnection(generation)) return;
+
             InetAddress selectedEndpoint = null;
             for (InetAddress address : resolvedEndpoints) {
-                endpointAddresses.add(address);
                 if (selectedEndpoint == null || (address instanceof Inet4Address && !(selectedEndpoint instanceof Inet4Address))) {
                     selectedEndpoint = address;
                 }
             }
+            if (selectedEndpoint == null) {
+                throw new IllegalArgumentException("Не удалось выбрать IP-адрес VPN-сервера: " + profile.server);
+            }
+            List<InetAddress> endpointAddresses = new ArrayList<InetAddress>(1);
+            endpointAddresses.add(selectedEndpoint);
             final String remoteAddress = selectedEndpoint.getHostAddress();
             LogStore.append(this, "VPN", "Адрес сервера " + profile.server + " разрешён в " + remoteAddress + ".");
-
-            acquireWakeLock();
 
             Builder builder = new Builder();
             builder.setSession(profile.name);
@@ -1968,18 +2109,25 @@ public class UniversalVpnService extends VpnService {
                 addIpv6RoutesExcludingEndpoint(builder, endpointAddresses);
             }
 
-            tunInterface = builder.establish();
-            if (tunInterface == null) {
-                LogStore.append(this, "VPN", "VpnService.Builder.establish() вернул null. Проверьте разрешение VPN.");
-                updateState(STATE_ERROR, profile.name);
+            ParcelFileDescriptor establishedTunnel = builder.establish();
+            if (establishedTunnel == null) {
+                failConnection(generation, profile.name, "VpnService.Builder.establish() вернул null. Проверьте разрешение VPN.", false);
+                return;
+            }
+            if (!isCurrentConnection(generation)) {
+                try { establishedTunnel.close(); } catch (IOException ignored) {}
                 return;
             }
 
-            boolean started = tunnelEngine.start(profile, tunInterface, "10.8.0.2", dnsPrimary, remoteAddress);
+            tunInterface = establishedTunnel;
+            acquireWakeLock();
+            boolean started = tunnelEngine.start(profile, tunInterface, tunAddress, dnsPrimary, remoteAddress, mtu);
+            if (!isCurrentConnection(generation)) {
+                stopTunnelResources(userStopped);
+                return;
+            }
             if (!started) {
-                LogStore.append(this, "VPN", "Нативный движок не запустился (см. лог выше).");
-                stopTunnel();
-                updateState(STATE_ERROR, profile.name);
+                failConnection(generation, profile.name, "Нативный движок не запустился (см. лог выше).", false);
                 return;
             }
 
@@ -1988,10 +2136,12 @@ public class UniversalVpnService extends VpnService {
             updateState(STATE_CONNECTED, profile.name);
             LogStore.append(this, "VPN", "Интерфейс tun0 активен (MTU " + mtu + ", DNS " + dnsPrimary + ")");
         } catch (Exception e) {
-            LogStore.append(this, "VPN", "Ошибка запуска туннеля: " + e.getMessage());
-            stopTunnel();
-            updateState(STATE_ERROR, profile.name);
-            scheduleReconnectIfAllowed();
+            if (!isCurrentConnection(generation)) {
+                stopTunnelResources(userStopped);
+                return;
+            }
+            failConnection(generation, profile == null ? "" : profile.name,
+                    "Ошибка запуска туннеля: " + e.getMessage(), true);
         }
     }
 
@@ -2190,8 +2340,20 @@ public class UniversalVpnService extends VpnService {
         }
     }
 
-    private void scheduleReconnectIfAllowed() {
-        if (!BuildConfig.ENABLE_RECONNECT_BACKOFF || userStopped || lastProfileId == null) {
+    private void failConnection(int generation, String profileName, String message, boolean retry) {
+        if (message != null && message.length() > 0) {
+            LogStore.append(this, "VPN", message);
+        }
+        boolean current = isCurrentConnection(generation);
+        stopTunnelResources(current || userStopped);
+        if (!current) return;
+        updateState(STATE_ERROR, profileName);
+        if (retry) scheduleReconnectIfAllowed(generation);
+    }
+
+    private void scheduleReconnectIfAllowed(final int generation) {
+        final String profileId = lastProfileId;
+        if (!BuildConfig.ENABLE_RECONNECT_BACKOFF || !isCurrentConnection(generation) || profileId == null) {
             return;
         }
         reconnectAttempt++;
@@ -2200,25 +2362,38 @@ public class UniversalVpnService extends VpnService {
         }
         long delayMs = (long) Math.min(30000, 2000 * Math.pow(2, reconnectAttempt - 1));
         LogStore.append(this, "VPN", "Повторное подключение #" + reconnectAttempt + " через " + (delayMs / 1000) + " сек.");
-        handler.postDelayed(new Runnable() {
+        final Runnable retry = new Runnable() {
             @Override
             public void run() {
-                if (!userStopped) {
-                    startTunnelAsync(lastProfileId);
+                if (pendingReconnect == this) pendingReconnect = null;
+                if (isCurrentConnection(generation) && profileId.equals(lastProfileId)) {
+                    startTunnelAsync(profileId, false, 0);
                 }
             }
-        }, delayMs);
+        };
+        pendingReconnect = retry;
+        handler.postDelayed(retry, delayMs);
     }
 
-    private void stopTunnel() {
-        handler.removeCallbacksAndMessages(null);
+    private void cancelPendingReconnect() {
+        Runnable retry = pendingReconnect;
+        pendingReconnect = null;
+        if (retry != null) handler.removeCallbacks(retry);
+    }
+
+    private void stopTunnelResources(boolean removeNotification) {
         if (tunnelEngine != null) tunnelEngine.stop();
         if (tunInterface != null) {
             try { tunInterface.close(); } catch (IOException ignored) {}
             tunInterface = null;
         }
         releaseWakeLock();
-        stopForeground(true);
+        if (removeNotification) stopForeground(true);
+    }
+
+    private void stopTunnel() {
+        cancelPendingReconnect();
+        stopTunnelResources(true);
         updateState(STATE_DISCONNECTED, "");
         LogStore.append(this, "VPN", "Туннель остановлен.");
     }
@@ -2268,14 +2443,41 @@ public class UniversalVpnService extends VpnService {
     @Override
     public void onRevoke() {
         userStopped = true;
+        connectionGeneration++;
+        cancelPendingReconnect();
         LogStore.append(this, "VPN", "Система отозвала разрешение VPN.");
-        stopTunnel();
+        try {
+            lifecycleExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    stopTunnel();
+                    stopSelf();
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            stopTunnel();
+            stopSelf();
+        }
         super.onRevoke();
     }
 
     @Override
     public void onDestroy() {
-        stopTunnel();
+        userStopped = true;
+        connectionGeneration++;
+        cancelPendingReconnect();
+        try {
+            lifecycleExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    stopTunnel();
+                }
+            });
+            lifecycleExecutor.shutdown();
+        } catch (RejectedExecutionException error) {
+            stopTunnel();
+            lifecycleExecutor.shutdown();
+        }
         super.onDestroy();
     }
 }
@@ -3246,10 +3448,21 @@ public class BootReceiver extends BroadcastReceiver {
     content: JSON.stringify(assetsIndex, null, 2),
   });
 
+  const exportedProfilePaths = new Set<string>();
   for (const profile of profiles) {
     const exported = exportProfileConfig(profile);
+    const extensionIndex = exported.filename.indexOf('.');
+    const filenameBase = extensionIndex > 0 ? exported.filename.slice(0, extensionIndex) : exported.filename;
+    const extension = extensionIndex > 0 ? exported.filename.slice(extensionIndex) : '';
+    let filename = exported.filename;
+    let suffix = 2;
+    while (exportedProfilePaths.has(filename)) {
+      filename = `${filenameBase}-${suffix}${extension}`;
+      suffix += 1;
+    }
+    exportedProfilePaths.add(filename);
     files.push({
-      path: `app/src/main/assets/profiles/${exported.filename}`,
+      path: `app/src/main/assets/profiles/${filename}`,
       category: 'profiles',
       language: exported.language,
       description: `Готовый конфиг протокола ${profile.protocol} для профиля "${profile.name}".`,
@@ -3650,7 +3863,7 @@ chmod +x scripts/build-native.sh scripts/build-apk.sh
 
 ## Сборка APK
 
-Для Gradle нужен JDK 8 или 11 и версия Gradle, совместимая с Android Gradle Plugin 4.2.2 (рекомендуется JDK 11 и Gradle 6.7.1). Установите Android SDK Platform ${config.compileSdkVersion} и Build-Tools 29.0.3:
+Для Gradle нужен JDK 8 или 11 и версия Gradle, совместимая с Android Gradle Plugin 4.2.2 (рекомендуется JDK 11 и Gradle 6.7.1). Установите Android SDK Platform ${compileSdkVersion} и Build-Tools 29.0.3:
 
 ~~~bash
 export ANDROID_HOME=/path/to/android-sdk

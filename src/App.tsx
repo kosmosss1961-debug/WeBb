@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Download, CheckCircle2 } from 'lucide-react';
 import type { AndroidBuildConfig, VpnProfile } from './core/types';
-import { generateAndroidProject, validatePackageName } from './core/androidProjectGenerator';
+import { generateAndroidProject, validateBuildConfig } from './core/androidProjectGenerator';
 import { downloadProjectZip } from './utils/download';
 import {
   loadBuildConfig,
@@ -33,14 +33,18 @@ export default function App() {
   });
   const [isExporting, setIsExporting] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
 
   useEffect(() => {
-    saveProfiles(profiles);
-  }, [profiles]);
-
-  useEffect(() => {
-    saveBuildConfig(buildConfig);
-  }, [buildConfig]);
+    const profilesSaved = saveProfiles(profiles);
+    const configSaved = saveBuildConfig(buildConfig);
+    setStorageWarning(
+      profilesSaved && configSaved
+        ? null
+        : 'Браузер не смог сохранить изменения. Они доступны в этой сессии, но могут исчезнуть после перезагрузки; скачайте архив или освободите место в хранилище.',
+    );
+  }, [profiles, buildConfig]);
 
   const projectFiles = useMemo(
     () => generateAndroidProject(buildConfig, profiles),
@@ -68,12 +72,14 @@ export default function App() {
   }
 
   async function handleDownloadZip() {
-    if (validatePackageName(buildConfig.packageName)) {
+    if (validateBuildConfig(buildConfig).length > 0) {
+      setExportError(null);
       setActiveTab('build');
       return;
     }
     setIsExporting(true);
     setExportNotice(null);
+    setExportError(null);
     try {
       const slug =
         buildConfig.appName
@@ -84,6 +90,8 @@ export default function App() {
       await downloadProjectZip(zipName, projectFiles);
       setExportNotice(`Архив ${zipName} (${projectFiles.length} файлов) готов.`);
       window.setTimeout(() => setExportNotice(null), 4500);
+    } catch {
+      setExportError('Не удалось сформировать ZIP. Проверьте свободную память браузера и попробуйте ещё раз.');
     } finally {
       setIsExporting(false);
     }
@@ -189,6 +197,22 @@ export default function App() {
             <span>{exportNotice}</span>
           </div>
         )}
+        {exportError && (
+          <div
+            role="alert"
+            className="mb-5 rounded-lg border border-[#7F1D1D] bg-[#2B1215] px-4 py-2.5 text-sm text-[#FCA5A5]"
+          >
+            {exportError}
+          </div>
+        )}
+        {storageWarning && (
+          <div
+            role="alert"
+            className="mb-5 rounded-lg border border-[#7F1D1D] bg-[#2B1215] px-4 py-2.5 text-sm text-[#FCA5A5]"
+          >
+            {storageWarning}
+          </div>
+        )}
 
         {activeTab === 'profiles' && (
           <ProfilesView
@@ -231,10 +255,10 @@ export default function App() {
       <footer className="border-t border-[#1E212A] bg-[#0F1116]">
         <div className="mx-auto flex max-w-[1360px] flex-col gap-2 px-4 py-4 text-xs text-[#8B93A4] sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
           <span>
-            KitKatVPN Studio · Конструктор реального Android 4.4.4 (API 19) VPN-клиента
+            KitKatVPN Studio · Конструктор Android-проекта для KitKat (API 19)
           </span>
           <span>
-            Данные сохраняются локально в браузере · Без симуляции туннелей
+            Профили и секреты хранятся в localStorage без шифрования · не используйте на общих устройствах · без симуляции туннелей
           </span>
         </div>
       </footer>

@@ -1,4 +1,3 @@
-import JSZip from 'jszip';
 import type { GeneratedFile } from '../core/types';
 
 export function downloadTextFile(filename: string, content: string): void {
@@ -10,6 +9,7 @@ export async function downloadProjectZip(
   zipFilename: string,
   files: GeneratedFile[],
 ): Promise<void> {
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   for (const file of files) {
     zip.file(file.path, file.content);

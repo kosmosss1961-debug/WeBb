@@ -208,9 +208,33 @@ function isValidPort(port: number): boolean {
 }
 
 function isValidHost(host: string): boolean {
-  const cleaned = host.trim();
-  if (!cleaned || /\s/.test(cleaned)) return false;
-  return cleaned.length >= 2 && cleaned.length <= 253;
+  let cleaned = host.trim();
+  if (!cleaned || /\s/.test(cleaned) || cleaned.length > 253) return false;
+  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+    cleaned = cleaned.slice(1, -1);
+  }
+
+  if (cleaned.includes(':')) {
+    try {
+      return new URL(`http://[${cleaned}]/`).hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  if (/^\d+(?:\.\d+){3}$/.test(cleaned)) {
+    const octets = cleaned.split('.');
+    return octets.every((octet) => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
+  }
+
+  const hostname = cleaned.endsWith('.') ? cleaned.slice(0, -1) : cleaned;
+  if (!hostname) return false;
+  return hostname.split('.').every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label),
+  );
 }
 
 function isValidUuid(uuid: string): boolean {
@@ -276,6 +300,9 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
 
   switch (profile.protocol) {
     case 'openvpn': {
+      const hasAuthUserPass = profile.rawConfig
+        .split(/\r?\n/)
+        .some((line) => /^\s*auth-user-pass(?:\s|$)/i.test(line));
       checks.push({
         id: 'ovpn-tun',
         title: 'OpenVPN Android adapter отсутствует',
@@ -332,7 +359,7 @@ export function analyzeKitKatCompatibility(profile: VpnProfile): CompatibilityCh
         });
       }
 
-      if (!profile.hasClientCert && !profile.hasClientKey && !profile.rawConfig.includes('auth-user-pass')) {
+      if (!profile.hasClientCert && !profile.hasClientKey && !hasAuthUserPass) {
         checks.push({
           id: 'ovpn-auth',
           title: 'Не обнаружена аутентификация',
@@ -590,11 +617,16 @@ function parseShadowsocksUri(uri: string, customName?: string): VpnProfile {
     const atIdx = cleanBody.lastIndexOf('@');
     const userPart = cleanBody.slice(0, atIdx);
     const hostPart = cleanBody.slice(atIdx + 1);
-    const decodedUser = userPart.includes(':') ? userPart : decodeBase64Flexible(userPart);
+    const plainUserInfo = userPart.includes(':');
+    const decodedUser = plainUserInfo ? userPart : decodeBase64Flexible(userPart);
     const colonIdx = decodedUser.indexOf(':');
     if (colonIdx === -1) throw new Error('Неверный формат учётных данных Shadowsocks (ожидается method:password).');
-    cipher = decodedUser.slice(0, colonIdx);
-    password = decodedUser.slice(colonIdx + 1);
+    cipher = plainUserInfo
+      ? decodeURIComponent(decodedUser.slice(0, colonIdx))
+      : decodedUser.slice(0, colonIdx);
+    password = plainUserInfo
+      ? decodeURIComponent(decodedUser.slice(colonIdx + 1))
+      : decodedUser.slice(colonIdx + 1);
     const hp = splitHostPort(hostPart);
     server = hp.host;
     port = hp.port;
@@ -716,6 +748,7 @@ function parseVmessUri(uri: string, customName?: string): VpnProfile {
   const net = String(data.net || 'tcp').toLowerCase();
   const transport: VpnProfile['transport'] =
     net === 'ws' || net === 'grpc' || net === 'h2' ? net : 'tcp';
+  const tls = String(data.tls || '').toLowerCase() === 'tls';
 
   return {
     id: createProfileId(),
@@ -725,8 +758,9 @@ function parseVmessUri(uri: string, customName?: string): VpnProfile {
     port,
     transport,
     uuid: String(data.id || ''),
-    tls: String(data.tls || '').toLowerCase() === 'tls',
-    security: String(data.scy || 'auto'),
+    tls,
+    cipher: String(data.scy || 'auto'),
+    security: tls ? 'tls' : 'none',
     sni: data.sni ? String(data.sni) : data.host ? String(data.host) : undefined,
     wsPath: data.path ? String(data.path) : undefined,
     rawConfig: uri,
@@ -826,6 +860,25 @@ function parseWireGuardConf(conf: string, customName?: string): VpnProfile {
   };
 }
 
+function getInlineBlock(conf: string, tag: string): string {
+  const match = new RegExp(String.raw`<${tag}>([\s\S]*?)</${tag}>`, 'i').exec(conf);
+  return match?.[1] || '';
+}
+
+function hasCertificate(content: string): boolean {
+  return /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/i.test(content);
+}
+
+function hasPrivateKey(content: string): boolean {
+  return /-----BEGIN (?:RSA |EC |ENCRYPTED |OPENSSH )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA |EC |ENCRYPTED |OPENSSH )?PRIVATE KEY-----/i.test(content);
+}
+
+function hasNonCommentContent(content: string): boolean {
+  return content
+    .split(/\r?\n/)
+    .some((line) => line.trim().length > 0 && !/^[#;]/.test(line.trim()));
+}
+
 function parseOpenVpnConf(conf: string, customName?: string): VpnProfile {
   let server = '';
   let port = 1194;
@@ -860,6 +913,13 @@ function parseOpenVpnConf(conf: string, customName?: string): VpnProfile {
     }
   }
 
+  const activeConfig = conf
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*[#;]/.test(line))
+    .join('\n');
+  const pkcs12Configured = /^\s*pkcs12\s+\S+/im.test(activeConfig);
+  const tlsAuthBlock = getInlineBlock(conf, 'tls-auth') || getInlineBlock(conf, 'tls-crypt');
+
   return {
     id: createProfileId(),
     name: customName?.trim() || `OpenVPN ${server || 'Server'}`,
@@ -871,10 +931,17 @@ function parseOpenVpnConf(conf: string, customName?: string): VpnProfile {
     tlsVersionMin,
     compress,
     mtu,
-    hasCaCert: /<ca>[\s\S]*?<\/ca>/i.test(conf) || /^\s*ca\s+\S+/im.test(conf),
-    hasClientCert: /<cert>[\s\S]*?<\/cert>/i.test(conf) || /^\s*cert\s+\S+/im.test(conf),
-    hasClientKey: /<key>[\s\S]*?<\/key>/i.test(conf) || /^\s*key\s+\S+/im.test(conf),
-    hasTlsAuth: /<(tls-auth|tls-crypt)>[\s\S]*?<\/\1>/i.test(conf),
+    hasCaCert: hasCertificate(getInlineBlock(conf, 'ca')) || /^\s*ca\s+\S+/im.test(activeConfig),
+    hasClientCert:
+      hasCertificate(getInlineBlock(conf, 'cert')) ||
+      /^\s*cert\s+\S+/im.test(activeConfig) ||
+      pkcs12Configured,
+    hasClientKey:
+      hasPrivateKey(getInlineBlock(conf, 'key')) ||
+      /^\s*key\s+\S+/im.test(activeConfig) ||
+      pkcs12Configured,
+    hasTlsAuth:
+      hasNonCommentContent(tlsAuthBlock) || /^\s*tls-(?:auth|crypt)\s+\S+/im.test(activeConfig),
     rawConfig: conf,
     sourceKind: 'imported',
     createdAt: new Date().toISOString(),
@@ -972,21 +1039,22 @@ PersistentKeepalive = 25
   }
 
   if (profile.protocol === 'vless' || profile.protocol === 'trojan' || profile.protocol === 'vmess') {
+    const isReality = profile.security === 'reality';
     const streamSettings: Record<string, unknown> = {
       network: profile.transport,
-      security: profile.security || (profile.tls ? 'tls' : 'none'),
+      security: isReality ? 'reality' : profile.security || (profile.tls ? 'tls' : 'none'),
     };
-    if (profile.tls || profile.security === 'tls') {
-      streamSettings.tlsSettings = {
-        serverName: profile.sni || profile.server,
-        allowInsecure: false,
-      };
-    } else if (profile.security === 'reality') {
+    if (isReality) {
       streamSettings.realitySettings = {
         serverName: profile.sni || profile.server,
         publicKey: profile.publicKey || '',
         shortId: profile.shortId || '',
         fingerprint: 'chrome',
+      };
+    } else if (profile.tls || profile.security === 'tls') {
+      streamSettings.tlsSettings = {
+        serverName: profile.sni || profile.server,
+        allowInsecure: false,
       };
     }
     if (profile.transport === 'ws') {
@@ -1042,7 +1110,7 @@ PersistentKeepalive = 25
                       {
                         id: profile.uuid || '',
                         alterId: 0,
-                        security: profile.security || 'auto',
+                        security: profile.cipher || 'auto',
                       },
                     ],
                   },
@@ -1093,5 +1161,6 @@ export function buildShadowsocksUri(
   name: string,
 ): string {
   const encoded = encodeBase64(`${cipher}:${password}`).replace(/=+$/, '');
-  return `ss://${encoded}@${server}:${port}#${encodeURIComponent(name)}`;
+  const formattedServer = server.includes(':') && !server.startsWith('[') ? `[${server}]` : server;
+  return `ss://${encoded}@${formattedServer}:${port}#${encodeURIComponent(name)}`;
 }

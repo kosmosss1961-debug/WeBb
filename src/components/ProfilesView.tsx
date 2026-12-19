@@ -21,6 +21,7 @@ import {
   parseVpnInput,
 } from '../core/vpnParser';
 import { downloadTextFile } from '../utils/download';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { SeverityLabel } from './SeverityLabel';
 
 interface ProfilesViewProps {
@@ -38,6 +39,8 @@ interface ProfilesViewProps {
 }
 
 type ProtocolFilter = 'all' | VpnProtocol;
+
+const MAX_CONFIG_SIZE_BYTES = 2 * 1024 * 1024;
 
 const SHORT_PROTO: Record<VpnProtocol, string> = {
   openvpn: 'OVPN',
@@ -82,6 +85,7 @@ export function ProfilesView({
   const [l2tpPass, setL2tpPass] = useState('');
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) || profiles[0] || null,
@@ -108,12 +112,18 @@ export function ProfilesView({
     { id: 'wireguard', label: 'WireGuard' },
     { id: 'vless', label: 'VLESS' },
     { id: 'trojan', label: 'Trojan' },
+    { id: 'vmess', label: 'VMess' },
     { id: 'socks5', label: 'SOCKS5' },
+    { id: 'l2tp_ipsec', label: 'L2TP/IPsec' },
   ];
 
   function handleParseAndAdd(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
+    if (rawInput.length > MAX_CONFIG_SIZE_BYTES) {
+      setFormError('Конфигурация слишком большая. Максимальный размер — 2 МБ.');
+      return;
+    }
     const res = parseVpnInput(rawInput, customName);
     if (!res.profile) {
       setFormError(res.error || 'Не удалось разобрать конфигурацию.');
@@ -151,6 +161,10 @@ export function ProfilesView({
       sourceKind: 'imported',
       createdAt: new Date().toISOString(),
     };
+    if (analyzeKitKatCompatibility(profile).some((check) => check.id === 'invalid-host')) {
+      setFormError('Укажите корректный IPv4-, IPv6-адрес или домен без пробелов.');
+      return;
+    }
     onAddProfile(profile);
     setL2tpName('');
     setL2tpServer('');
@@ -161,24 +175,50 @@ export function ProfilesView({
   }
 
   function handleFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
     if (!file) return;
+    input.value = '';
+    if (file.size > MAX_CONFIG_SIZE_BYTES) {
+      setFormError('Файл слишком большой. Максимальный размер конфигурации — 2 МБ.');
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       const content = typeof reader.result === 'string' ? reader.result : '';
+      if (!content) {
+        setFormError('Файл пуст или не удалось прочитать его как текст.');
+        return;
+      }
       setRawInput(content);
       if (!customName.trim()) {
         setCustomName(file.name.replace(/\.(ovpn|conf|txt)$/i, ''));
       }
       setFormError(null);
     };
-    reader.readAsText(file);
-    e.target.value = '';
+    reader.onerror = () => {
+      setFormError('Не удалось прочитать файл. Попробуйте выбрать его ещё раз.');
+    };
+    reader.onabort = () => {
+      setFormError('Чтение файла было отменено. Попробуйте ещё раз.');
+    };
+    try {
+      reader.readAsText(file);
+    } catch {
+      setFormError('Не удалось открыть файл. Проверьте формат и попробуйте ещё раз.');
+    }
   }
 
-  function handleCopyConfig(profile: VpnProfile) {
+  async function handleCopyConfig(profile: VpnProfile) {
     const exported = exportProfileConfig(profile);
-    navigator.clipboard?.writeText(exported.content);
+    const copied = await copyTextToClipboard(exported.content);
+    if (!copied) {
+      setCopiedId(null);
+      setCopyError('Не удалось скопировать конфигурацию. Используйте кнопку скачивания файла.');
+      return;
+    }
+    setCopyError(null);
     setCopiedId(profile.id);
     window.setTimeout(() => setCopiedId((prev) => (prev === profile.id ? null : prev)), 1500);
   }
@@ -201,6 +241,12 @@ export function ProfilesView({
 
   return (
     <div className="space-y-6">
+      {profiles.length > 0 && (
+        <p role="note" className="rounded-xl border border-[#7F1D1D] bg-[#2B1215] px-4 py-3 text-xs leading-relaxed text-[#FCA5A5]">
+          Экспорт ZIP включает все профили, в том числе пароли и ключи, в незашифрованный проект и APK. Не публикуйте архив с реальными учётными данными.
+        </p>
+      )}
+
       {/* Happ-inspired Hero Split: Center Circular Action Hub + Active Node List */}
       <div className="grid gap-5 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)] lg:items-stretch">
         {/* Left: Happ-style dark circular action card */}
@@ -363,6 +409,12 @@ export function ProfilesView({
             </div>
           </div>
 
+          {copyError && (
+            <div role="alert" className="mt-3 rounded-lg border border-[#7F1D1D] bg-[#2B1215] px-3 py-2 text-xs text-[#FCA5A5]">
+              {copyError}
+            </div>
+          )}
+
           {/* Happ-style dark server node rows */}
           <div className="mt-4 flex-1">
             {filteredProfiles.length === 0 ? (
@@ -517,6 +569,9 @@ export function ProfilesView({
                 <p className="mt-0.5 text-xs text-[#8B93A4]">
                   Импортируйте реальный файл или URI. Шаблоны используют тестовые адреса RFC 5737 (example.org).
                 </p>
+                <p className="mt-1 text-xs text-[#FBBF24]">
+                  Пароли и ключи хранятся в localStorage браузера без шифрования; не используйте общие устройства.
+                </p>
               </div>
             </div>
 
@@ -565,6 +620,7 @@ export function ProfilesView({
                   <input
                     id="profile-name-input"
                     type="text"
+                    maxLength={80}
                     value={customName}
                     onChange={(e) => setCustomName(e.target.value)}
                     placeholder="Например, Домашний OpenVPN"
@@ -601,6 +657,7 @@ export function ProfilesView({
                 <textarea
                   id="profile-raw-input"
                   rows={5}
+                  maxLength={MAX_CONFIG_SIZE_BYTES}
                   value={rawInput}
                   onChange={(e) => setRawInput(e.target.value)}
                   placeholder="Вставьте ss://, vless://, trojan://, vmess://, socks5:// или текст .ovpn / WireGuard .conf"
@@ -661,6 +718,7 @@ export function ProfilesView({
                   <input
                     id="l2tp-name"
                     type="text"
+                    maxLength={80}
                     value={l2tpName}
                     onChange={(e) => setL2tpName(e.target.value)}
                     placeholder="Офисный L2TP"
@@ -674,6 +732,9 @@ export function ProfilesView({
                   <input
                     id="l2tp-server"
                     type="text"
+                    maxLength={253}
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={l2tpServer}
                     onChange={(e) => setL2tpServer(e.target.value)}
                     placeholder="vpn.example.org"
@@ -686,7 +747,9 @@ export function ProfilesView({
                   </label>
                   <input
                     id="l2tp-psk"
-                    type="text"
+                    type="password"
+                    maxLength={512}
+                    autoComplete="new-password"
                     value={l2tpPsk}
                     onChange={(e) => setL2tpPsk(e.target.value)}
                     placeholder="Секретный ключ"
@@ -701,6 +764,8 @@ export function ProfilesView({
                     <input
                       id="l2tp-user"
                       type="text"
+                      maxLength={256}
+                      autoComplete="off"
                       value={l2tpUser}
                       onChange={(e) => setL2tpUser(e.target.value)}
                       className="h-10 w-full rounded-xl border border-[#2A2F3B] bg-[#0E1015] px-3 text-sm text-[#F3F4F6] focus:border-[#2F7CF6] focus:outline-none"
@@ -713,6 +778,8 @@ export function ProfilesView({
                     <input
                       id="l2tp-pass"
                       type="password"
+                      maxLength={512}
+                      autoComplete="new-password"
                       value={l2tpPass}
                       onChange={(e) => setL2tpPass(e.target.value)}
                       className="h-10 w-full rounded-xl border border-[#2A2F3B] bg-[#0E1015] px-3 text-sm text-[#F3F4F6] focus:border-[#2F7CF6] focus:outline-none"

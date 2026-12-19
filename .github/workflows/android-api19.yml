@@ -35,7 +35,7 @@ jobs:
         run: |
           npm run lint
           npm run build
-          npx tsx --test src/core/androidProjectGenerator.test.ts src/core/vpnParser.test.ts
+          npm test
           npx tsx scripts/generate-android-project.ts
 
       - name: Set up Java 11

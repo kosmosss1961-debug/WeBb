@@ -3,9 +3,11 @@ import { Check, Copy, Download, RotateCcw } from 'lucide-react';
 import type { AndroidBuildConfig, TargetAbi } from '../core/types';
 import {
   DEFAULT_BUILD_CONFIG,
+  validateBuildConfig,
   validateIpv4,
   validatePackageName,
 } from '../core/androidProjectGenerator';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface BuildSettingsViewProps {
   config: AndroidBuildConfig;
@@ -25,6 +27,7 @@ export function BuildSettingsView({
   onDownloadZip,
 }: BuildSettingsViewProps) {
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   function pluralRu(n: number, one: string, few: string, many: string): string {
     const abs = Math.abs(n) % 100;
@@ -36,6 +39,7 @@ export function BuildSettingsView({
   }
 
   const packageError = validatePackageName(config.packageName);
+  const buildErrors = validateBuildConfig(config);
   const dns1Error = !validateIpv4(config.defaultDnsPrimary)
     ? 'Укажите корректный IPv4-адрес (например, 1.1.1.1).'
     : null;
@@ -57,8 +61,14 @@ export function BuildSettingsView({
     });
   }
 
-  function copyCommand(id: string, cmd: string) {
-    navigator.clipboard?.writeText(cmd);
+  async function copyCommand(id: string, cmd: string) {
+    const copied = await copyTextToClipboard(cmd);
+    if (!copied) {
+      setCopiedCmd(null);
+      setCopyError('Не удалось скопировать команду. Выделите её и скопируйте вручную.');
+      return;
+    }
+    setCopyError(null);
     setCopiedCmd(id);
     window.setTimeout(() => setCopiedCmd((prev) => (prev === id ? null : prev)), 1500);
   }
@@ -117,6 +127,7 @@ export function BuildSettingsView({
               <input
                 id="cfg-app-name"
                 type="text"
+                maxLength={80}
                 value={config.appName}
                 onChange={(e) => update('appName', e.target.value)}
                 className="h-10 w-full rounded-xl border border-[#2A2F3B] bg-[#0E1015] px-3 text-sm text-[#F3F4F6] focus:border-[#2F7CF6] focus:outline-none"
@@ -130,6 +141,7 @@ export function BuildSettingsView({
               <input
                 id="cfg-package"
                 type="text"
+                maxLength={255}
                 value={config.packageName}
                 onChange={(e) => update('packageName', e.target.value)}
                 className={`h-10 w-full rounded-xl border bg-[#0E1015] px-3 font-mono text-xs text-[#F3F4F6] focus:outline-none ${
@@ -150,6 +162,7 @@ export function BuildSettingsView({
               <input
                 id="cfg-version"
                 type="text"
+                maxLength={64}
                 value={config.versionName}
                 onChange={(e) => update('versionName', e.target.value)}
                 className="h-10 w-full rounded-xl border border-[#2A2F3B] bg-[#0E1015] px-3 font-mono text-sm text-[#F3F4F6] focus:border-[#2F7CF6] focus:outline-none"
@@ -236,6 +249,15 @@ export function BuildSettingsView({
               </select>
             </div>
           </div>
+
+          {buildErrors.length > 0 && (
+            <div role="alert" className="rounded-xl border border-[#7F1D1D] bg-[#2B1215] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+              <p className="font-semibold">Исправьте ошибки перед экспортом проекта:</p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-5">
+                {buildErrors.map((error) => <li key={error}>{error}</li>)}
+              </ul>
+            </div>
+          )}
 
           <div className="border-t border-[#23262F] pt-5">
             <h2 className="text-sm font-semibold text-[#F9FAFB]">
@@ -353,10 +375,15 @@ export function BuildSettingsView({
               <span className="tabular-nums font-medium text-[#F3F4F6]">{profileCount}</span>{' '}
               {pluralRu(profileCount, 'профиль', 'профиля', 'профилей')}.
             </p>
+            {profileCount > 0 && (
+              <p className="mt-2 rounded-lg border border-[#7F1D1D] bg-[#2B1215] px-3 py-2 text-xs text-[#FCA5A5]">
+                Профили и секреты включаются в assets проекта и APK без шифрования. Не публикуйте архив или APK с реальными учётными данными.
+              </p>
+            )}
             <button
               type="button"
               onClick={onDownloadZip}
-              disabled={isExporting || Boolean(packageError)}
+              disabled={isExporting || buildErrors.length > 0}
               className="mt-4 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[#2F7CF6] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1F6BE3] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
@@ -396,6 +423,11 @@ export function BuildSettingsView({
             <h2 className="text-sm font-semibold text-[#F9FAFB]">
               Команды сборки в терминале
             </h2>
+            {copyError && (
+              <p role="alert" className="rounded-lg border border-[#7F1D1D] bg-[#2B1215] px-3 py-2 text-xs text-[#FCA5A5]">
+                {copyError}
+              </p>
+            )}
             {buildCommands.map((item) => (
               <div key={item.id}>
                 <div className="mb-1 flex items-center justify-between gap-2">

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Check, Copy, Download, FileCode2, Search } from 'lucide-react';
 import type { GeneratedFile, ProjectFileCategory } from '../core/types';
 import { downloadTextFile } from '../utils/download';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface CodeExplorerViewProps {
   files: GeneratedFile[];
@@ -24,6 +25,7 @@ export function CodeExplorerView({ files }: CodeExplorerViewProps) {
     files.find((f) => f.path.endsWith('UniversalVpnService.java'))?.path || files[0]?.path || '',
   );
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   const filteredFiles = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -45,9 +47,15 @@ export function CodeExplorerView({ files }: CodeExplorerViewProps) {
 
   const lines = useMemo(() => (activeFile ? activeFile.content.split('\n') : []), [activeFile]);
 
-  function handleCopy() {
+  async function handleCopy() {
     if (!activeFile) return;
-    navigator.clipboard?.writeText(activeFile.content);
+    const didCopy = await copyTextToClipboard(activeFile.content);
+    if (!didCopy) {
+      setCopied(false);
+      setCopyError('Не удалось скопировать файл. Скачайте его или выделите текст вручную.');
+      return;
+    }
+    setCopyError(null);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   }
@@ -197,6 +205,11 @@ export function CodeExplorerView({ files }: CodeExplorerViewProps) {
                 </button>
               </div>
             </div>
+            {copyError && (
+              <p role="alert" className="border-b border-[#23262F] bg-[#2B1215] px-4 py-2 text-xs text-[#FCA5A5]">
+                {copyError}
+              </p>
+            )}
 
             <div className="code-scroll max-h-[600px] overflow-auto bg-[#0E1015] p-4">
               <table className="w-full border-collapse font-mono text-xs leading-5">
